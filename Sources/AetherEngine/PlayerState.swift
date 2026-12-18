@@ -598,6 +598,13 @@ public struct LoadOptions: Sendable, Equatable {
     /// A tuning field: `reloadAtCurrentPosition(applying:)` carries a change.
     public var videoDeband: VideoDebandOptions? = nil
 
+    /// Upscale SDR video on the software path with ArtCNN on the Apple Neural Engine (`VideoUpscaleOptions`),
+    /// combined into the same pass as `videoDither` and `videoDeband` when the display is larger than the
+    /// source (up to 1080p -> 4K). nil (the default) disables ArtCNN upscaling.
+    ///
+    /// A tuning field: `reloadAtCurrentPosition(applying:)` carries a change.
+    public var videoUpscale: VideoUpscaleOptions? = nil
+
 
     /// Which scaler the upscale stage runs when `upscalesLowResolutionVideo` is on (AE#1039). `.automatic`
     /// (the default) is the route described there. `.lineArt` replaces it with a 2x line-art network
@@ -1258,6 +1265,7 @@ public struct LoadOptions: Sendable, Equatable {
         videoProcessing: VideoProcessingOptions? = nil,
         videoDither: VideoDitherOptions? = nil,
         videoDeband: VideoDebandOptions? = nil,
+        videoUpscale: VideoUpscaleOptions? = nil,
         matchContentEnabled: Bool = true,
         panelIsInHDRMode: Bool = false,
         attemptsHDRMasterOnUnprovenPanel: Bool = true,
@@ -1332,6 +1340,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.upscalesLowResolutionVideo = upscalesLowResolutionVideo
         self.videoDither = videoDither
         self.videoDeband = videoDeband
+        self.videoUpscale = videoUpscale
         self.upscaleScaler = upscaleScaler
         self.videoProcessing = videoProcessing
         self.matchContentEnabled = matchContentEnabled

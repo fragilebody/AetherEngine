@@ -1,6 +1,7 @@
 import CoreMedia
 import CoreVideo
 import Foundation
+import IOSurface
 import Metal
 
 /// How `VideoDitherer` (and `LoadOptions.videoDither`) dithers SDR video, after mpv's options of the same names.
@@ -108,6 +109,8 @@ public final class VideoDitherer: @unchecked Sendable {
     public let options: VideoDitherOptions
     /// The deband stage in front of the dither; nil is none.
     public let deband: VideoDebandOptions?
+    /// The ArtCNN 2x luma upscale stage in front of the dither; nil is none.
+    public let upscale: VideoUpscaleOptions?
 
     /// The depth of the frames `dither(_:)` returns: 8 or 10.
     public var outputBits: Int { options.resolvedBits }
@@ -122,13 +125,21 @@ public final class VideoDitherer: @unchecked Sendable {
 
     /// The device the pass runs on; an overlay's texture must be made on it.
     public let device: MTLDevice
-    /// GPU time of the last frame's command buffer, in seconds (0 before the first).
+    /// GPU time of the last frame's command buffer(s), in seconds (0 before the first).
     public var lastGPUSeconds: Double { lock.lock(); defer { lock.unlock() }; return _lastGPUSeconds }
     private var _lastGPUSeconds = 0.0
+    /// ANE inference time of the last frame, in seconds (0 when upscaling did not run or hit cache).
+    public var lastANESeconds: Double { lock.lock(); defer { lock.unlock() }; return _lastANESeconds }
+    private var _lastANESeconds = 0.0
+    /// True when the last frame was upscaled by ArtCNN.
+    public var lastUpscaleActive: Bool { lock.lock(); defer { lock.unlock() }; return _lastUpscaleActive }
+    private var _lastUpscaleActive = false
     /// Bound when a frame has no overlay: the shader always has one.
     private let noOverlay: MTLTexture
     private let queue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
+    /// Optional ArtCNN ANE 2x luma upscaler.
+    let upscaler: ArtCNNUpscaler?
     /// The frame's planes and the output, kept per surface (`SurfaceTextureCache`): CoreVideo's cache
     /// made new ones every frame.
     private let textures: SurfaceTextureCache
@@ -147,16 +158,19 @@ public final class VideoDitherer: @unchecked Sendable {
     /// Nil without a Metal device, or when the pass cannot be compiled. `device` nil is the system's
     /// default; a host that hands the pass an overlay gives the device its textures are on.
     public convenience init?(options: VideoDitherOptions = VideoDitherOptions(), deband: VideoDebandOptions? = nil,
-                             device: MTLDevice? = nil) {
-        self.init(options: options, deband: deband, device: device, synchronousMatrix: false)
+                             upscale: VideoUpscaleOptions? = nil, device: MTLDevice? = nil) {
+        self.init(options: options, deband: deband, upscale: upscale, device: device,
+                  synchronousMatrix: false, synchronousUpscaler: false)
     }
 
     /// `synchronousMatrix` builds a missing fruit matrix before returning (tests).
-    init?(options: VideoDitherOptions, deband: VideoDebandOptions? = nil, device: MTLDevice? = nil,
-          synchronousMatrix: Bool) {
+    /// `synchronousUpscaler` compiles/loads the ArtCNN CoreML model synchronously on first frame (tests/benchmarks).
+    init?(options: VideoDitherOptions, deband: VideoDebandOptions? = nil, upscale: VideoUpscaleOptions? = nil,
+          device: MTLDevice? = nil, synchronousMatrix: Bool, synchronousUpscaler: Bool = false) {
         guard let device = device ?? MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else { return nil }
         self.options = options
         self.deband = deband
+        self.upscale = upscale
         let bits = options.resolvedBits
 
         let descriptor = MTLRenderPipelineDescriptor()
@@ -184,6 +198,9 @@ public final class VideoDitherer: @unchecked Sendable {
         self.device = device
         self.queue = queue
         self.pipeline = pipeline
+        self.upscaler = upscale.flatMap {
+            ArtCNNUpscaler(options: $0, device: device, queue: queue, synchronousBuild: synchronousUpscaler)
+        }
         self.textures = SurfaceTextureCache(device: device)
         self.matrix = first.texture
         self.matrixSize = first.size
@@ -216,40 +233,98 @@ public final class VideoDitherer: @unchecked Sendable {
         return (texture, size)
     }
 
-    /// `buffer` dithered into a new RGB buffer of the same size (`outputPixelFormat`), carrying its colour
-    /// tags, clean aperture and pixel aspect. Nil when the frame is not one this pass takes (HDR or Dolby
+    /// Whether ArtCNN upscaling should engage for a source of `(sourceWidth, sourceHeight)` rendered into
+    /// `(targetWidth, targetHeight)`.
+    public static func shouldUpscale(sourceWidth: Int, sourceHeight: Int, targetWidth: Int, targetHeight: Int) -> Bool {
+        ArtCNNUpscaler.shouldUpscale(sourceWidth: sourceWidth, sourceHeight: sourceHeight,
+                                     outputWidth: targetWidth, outputHeight: targetHeight)
+    }
+
+    /// `buffer` dithered (and optionally upscaled via ArtCNN on ANE) into a new RGB buffer (`outputPixelFormat`),
+    /// carrying its colour tags and pixel aspect. Nil when the frame is not one this pass takes (HDR or Dolby
     /// Vision transfer, a format that is not 8 or 10 bit bi-planar Y'CbCr) or the GPU failed: show `buffer` then.
     ///
-    /// `debandRangeScale` multiplies the deband radius: a caller whose frames were scaled up from the source
-    /// passes the factor (frame height over source height) so the radius stays in source pixels.
-    ///
-    /// `overlay` gives a picture to blend over the frame before it is dithered, or nil for none. It is
-    /// called once, with the frame's command buffer: passes it encodes there (to draw the overlay's
-    /// texture) run before this one, so the frame still costs one commit and one wait. It runs while the
-    /// pass is locked and must not call back into it. When `dither` returns nil those passes may not have run.
-    public func dither(_ buffer: CVPixelBuffer, debandRangeScale: Double = 1,
+    /// - Parameters:
+    ///   - outputSize: Desired RGB output pixel dimensions; `nil` keeps `buffer`'s dimensions (or 2x when
+    ///     `upscale` is set and the source is <= 1080p).
+    ///   - debandRangeScale: Multiplies the deband radius: a caller whose frames were scaled up from the source
+    ///     passes the factor (frame height over source height) so the radius stays in source pixels. When
+    ///     `outputSize` enlarges `buffer`, the pass scales the radius automatically.
+    ///   - frameInterval: Live frame interval in seconds for the ArtCNN overrun watchdog; `nil` disables step-down.
+    ///   - overlay: Gives a picture to blend over the frame before it is dithered, or nil for none.
+    public func dither(_ buffer: CVPixelBuffer,
+                       outputSize: (width: Int, height: Int)? = nil,
+                       debandRangeScale: Double = 1,
+                       frameInterval: Double? = nil,
                        overlay: ((MTLCommandBuffer) -> VideoDitherOverlay?)? = nil) -> CVPixelBuffer? {
         guard let layout = Self.layout(of: CVPixelBufferGetPixelFormatType(buffer)), Self.isSDR(buffer) else { return nil }
         lock.lock(); defer { lock.unlock() }
         let width = CVPixelBufferGetWidth(buffer), height = CVPixelBufferGetHeight(buffer)
-        guard width > 0, height > 0,
-              let output = makeOutput(width: width, height: height),
-              let luma = textures.texture(buffer, plane: 0, format: layout.bits > 8 ? .r16Unorm : .r8Unorm),
+        guard width > 0, height > 0 else { return failed("empty frame \(width)x\(height)") }
+
+        let targetW: Int
+        let targetH: Int
+        if let outputSize, outputSize.width > 0, outputSize.height > 0 {
+            targetW = max(2, outputSize.width & ~1)
+            targetH = max(2, outputSize.height & ~1)
+        } else if upscaler != nil, width <= ArtCNNUpscaler.maxSourceWidth, height <= ArtCNNUpscaler.maxSourceHeight {
+            targetW = width * 2
+            targetH = height * 2
+        } else {
+            targetW = width
+            targetH = height
+        }
+
+        guard let output = makeOutput(width: targetW, height: targetH),
+              let nativeLuma = textures.texture(buffer, plane: 0, format: layout.bits > 8 ? .r16Unorm : .r8Unorm),
               let chroma = textures.texture(buffer, plane: 1, format: layout.bits > 8 ? .rg16Unorm : .rg8Unorm),
               let target = textures.texture(output, format: outputBits >= 10 ? .bgr10a2Unorm : .bgra8Unorm,
-                                            usage: [.renderTarget, .shaderRead]),
-              let commands = queue.makeCommandBuffer()
-        else { return failed("no buffer or texture for a \(width)x\(height) frame") }
+                                            usage: [.renderTarget, .shaderRead])
+        else { return failed("no buffer or texture for a \(width)x\(height) -> \(targetW)x\(targetH) frame") }
 
-        let placed = overlay?(commands).flatMap { $0.frameRect.width > 0 && $0.frameRect.height > 0 ? $0 : nil }
+        let effectiveDebandScale = max(debandRangeScale, Double(targetH) / Double(height))
         var params = Self.params(layout: layout, matrix: UpscaleMatrix.of(buffer), bits: outputBits,
                                  matrixSize: options.algorithm == .none ? 0 : matrixSize,
                                  chromaOffset: Self.chromaOffset(of: buffer, luma: (width, height),
                                                                  chroma: (chroma.width, chroma.height)),
                                  phase: Self.phase(frame: frameIndex, options: options),
-                                 deband: deband, debandRangeScale: debandRangeScale,
+                                 deband: deband, debandRangeScale: effectiveDebandScale,
                                  frameIndex: UInt32(truncatingIfNeeded: frameIndex),
-                                 overlayRect: placed?.frameRect, overlayUVScale: placed?.uvScale ?? SIMD2(1, 1))
+                                 outputSize: SIMD2(Float(targetW), Float(targetH)))
+
+        var activeLuma = nativeLuma
+        var upscaleGPU = 0.0
+        var upscaleANE = 0.0
+        var upscaleRan = false
+        if let upscaler,
+           ArtCNNUpscaler.shouldUpscale(sourceWidth: width, sourceHeight: height,
+                                        outputWidth: targetW, outputHeight: targetH) {
+            let surfaceID = CVPixelBufferGetIOSurface(buffer).map { IOSurfaceGetID($0.takeUnretainedValue()) }
+            if let upscaled = upscaler.upscale(luma: nativeLuma, surfaceID: surfaceID,
+                                               width: width, height: height,
+                                               yScale: params.yScale, yOffset: params.yOffset,
+                                               frameInterval: frameInterval) {
+                activeLuma = upscaled.texture
+                // Upscaled luma is already decoded to normalized [0, 1] Y'.
+                params.yScale = 1
+                params.yOffset = 0
+                upscaleGPU = upscaled.gpuSeconds
+                upscaleANE = upscaled.aneSeconds
+                upscaleRan = true
+            }
+        }
+
+        guard let commands = queue.makeCommandBuffer() else {
+            return failed("no command buffer for a \(targetW)x\(targetH) frame")
+        }
+
+        let placed = overlay?(commands).flatMap { $0.frameRect.width > 0 && $0.frameRect.height > 0 ? $0 : nil }
+        if let placed {
+            params.overlayRect = SIMD4(Float(placed.frameRect.minX), Float(placed.frameRect.minY),
+                                       Float(placed.frameRect.maxX), Float(placed.frameRect.maxY))
+            params.overlayUVScale = placed.uvScale
+            params.overlayEnabled = 1
+        }
         frameIndex &+= 1
 
         let pass = MTLRenderPassDescriptor()
@@ -259,7 +334,7 @@ public final class VideoDitherer: @unchecked Sendable {
         guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return failed("no render encoder") }
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentBytes(&params, length: MemoryLayout<DitherShaderParams>.stride, index: 0)
-        encoder.setFragmentTexture(luma, index: 0)
+        encoder.setFragmentTexture(activeLuma, index: 0)
         encoder.setFragmentTexture(chroma, index: 1)
         encoder.setFragmentTexture(matrix, index: 2)
         encoder.setFragmentTexture(placed?.texture ?? noOverlay, index: 3)
@@ -268,12 +343,14 @@ public final class VideoDitherer: @unchecked Sendable {
         commands.commit()
         // Waited for here, so `buffer` and `output` (which hold the surfaces) outlive the GPU's use of them.
         commands.waitUntilCompleted()
-        _lastGPUSeconds = max(0, commands.gpuEndTime - commands.gpuStartTime)
+        _lastGPUSeconds = upscaleGPU + max(0, commands.gpuEndTime - commands.gpuStartTime)
+        _lastANESeconds = upscaleANE
+        _lastUpscaleActive = upscaleRan
         guard commands.status == .completed else {
             return failed("command buffer \(commands.status.rawValue): \(commands.error.map { "\($0)" } ?? "no error")")
         }
 
-        Self.carryAttachments(from: buffer, to: output)
+        Self.carryAttachments(from: buffer, to: output, scaled: targetW != width || targetH != height)
         if !described {
             described = true
             let matrixName = switch options.algorithm {
@@ -284,8 +361,10 @@ public final class VideoDitherer: @unchecked Sendable {
             let temporal = options.temporal && options.algorithm != .none ? ", temporal" : ""
             let debanded = deband.map { ", deband (iterations \($0.iterations), threshold \(Self.format($0.threshold)), "
                 + "range \(Self.format($0.range)), grain \(Self.format($0.grain)))" } ?? ""
-            EngineLog.emit("[Dither] \(matrixName)\(temporal)\(debanded) to \(outputBits) bits, "
-                           + "from \(layout.bits)-bit \(width)x\(height)", category: .engine)
+            let upscaledNote = upscale.map { ", upscale (\($0.variant.rawValue))" } ?? ""
+            let sizeText = (targetW != width || targetH != height) ? "\(width)x\(height) -> \(targetW)x\(targetH)" : "\(width)x\(height)"
+            EngineLog.emit("[Dither] \(matrixName)\(temporal)\(debanded)\(upscaledNote) to \(outputBits) bits, "
+                           + "from \(layout.bits)-bit \(sizeText)", category: .engine)
         }
         return output
     }
@@ -341,7 +420,8 @@ public final class VideoDitherer: @unchecked Sendable {
     static func params(layout: Layout, matrix: UpscaleMatrix, bits: Int, matrixSize: Int,
                        chromaOffset: SIMD2<Float>, phase: UInt32, deband: VideoDebandOptions? = nil,
                        debandRangeScale: Double = 1, frameIndex: UInt32 = 0,
-                       overlayRect: CGRect? = nil, overlayUVScale: SIMD2<Float> = SIMD2(1, 1)) -> DitherShaderParams {
+                       overlayRect: CGRect? = nil, overlayUVScale: SIMD2<Float> = SIMD2(1, 1),
+                       outputSize: SIMD2<Float> = .zero) -> DitherShaderParams {
         let codeScale: Float = layout.bits > 8 ? 65535.0 / 64.0 : 255.0
         let unit: Float = layout.bits > 8 ? 4 : 1
         let maxCode: Float = layout.bits > 8 ? 1023 : 255
@@ -381,7 +461,7 @@ public final class VideoDitherer: @unchecked Sendable {
             matrixSize: UInt32(matrixSize), phase: phase,
             debandIterations: debandIterations, frameIndex: frameIndex, debandRange: debandRange,
             overlayRect: overlayRect.map { SIMD4(Float($0.minX), Float($0.minY), Float($0.maxX), Float($0.maxY)) } ?? .zero,
-            overlayUVScale: overlayUVScale, overlayEnabled: overlayRect == nil ? 0 : 1)
+            overlayUVScale: overlayUVScale, outputSize: outputSize, overlayEnabled: overlayRect == nil ? 0 : 1)
     }
 
     /// Where the chroma samples sit, in chroma texels to add to a centred lookup. Untagged is left-sited,
@@ -412,12 +492,16 @@ public final class VideoDitherer: @unchecked Sendable {
         kCVImageBufferChromaSubsamplingKey as String,
     ]
 
-    /// The output keeps the input's colour primaries and transfer (the values are the same R'G'B'), its
-    /// clean aperture and pixel aspect. An untagged input is BT.709, as it is decoded.
-    static func carryAttachments(from source: CVPixelBuffer, to output: CVPixelBuffer) {
+    /// The output keeps the input's colour primaries and transfer (the values are the same R'G'B'), and its
+    /// pixel aspect. When `scaled` is true, clean aperture is dropped because the pixel grid changed size.
+    /// An untagged input is BT.709, as it is decoded.
+    static func carryAttachments(from source: CVPixelBuffer, to output: CVPixelBuffer, scaled: Bool = false) {
         CVBufferRemoveAllAttachments(output)
         var carried = (CVBufferCopyAttachments(source, .shouldPropagate) as? [String: Any]) ?? [:]
         for key in droppedAttachmentKeys { carried[key] = nil }
+        if scaled {
+            carried[kCVImageBufferCleanApertureKey as String] = nil
+        }
         if carried[kCVImageBufferColorPrimariesKey as String] == nil {
             carried[kCVImageBufferColorPrimariesKey as String] = kCVImageBufferColorPrimaries_ITU_R_709_2
         }

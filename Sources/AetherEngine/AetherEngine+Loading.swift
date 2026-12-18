@@ -2116,6 +2116,7 @@ extension AetherEngine {
         host.upscalePlan = upscaleRebuild.plan
         host.videoDither = loadedOptions.videoDither
         host.videoDeband = loadedOptions.videoDeband
+        host.videoUpscale = loadedOptions.videoUpscale
         let processingRebuild = VideoProcessingRouteDecision.forRebuild(
             sessionPlan: sourceVideoProcessingPlan, optionOn: loadedOptions.videoProcessing != nil,
             disabled: sourceVideoProcessingDisabled)

@@ -112,3 +112,26 @@ every `.info` line. See `EngineLog.osLogEnabled`.
 `VideoToolboxVideoFormat.decodesAtTenBits` takes an HEVC or AV1 stream's depth from its pixel format before
 `bits_per_raw_sample`, which FFmpeg leaves unset for HEVC in MP4 and Matroska. Upstream decoded such a 10-bit
 SDR source (most anime encodes) to 8 bits on the software path, before the upscale and dither stages saw it.
+
+## ArtCNN upscaling
+
+**Real-time 2× SDR luma super-resolution (`LoadOptions.videoUpscale`, public `VideoUpscaleOptions`,
+integrated into `VideoDitherer`).** Runs the MIT-licensed ArtCNN C4F16 / C4F32 (Neutral, DS, DN) models on the
+Apple Neural Engine via CoreML FP16 with zero-copy `IOSurface` Metal handoff:
+
+- `ArtCNNModelBuilder` (`Video/ArtCNNModelBuilder.swift`) builds CoreML Spec v7 FP16 `NeuralNetwork` packages
+  for any `(variant, width, height)` directly from bundled FP16 weight blobs (`Resources/ArtCNN/*.bin`,
+  extracted by `Scripts/extract-artcnn-weights.py`) and caches compiled `.mlmodelc` bundles in
+  `~/Library/Caches/AetherEngine/ArtCNN/` (LRU, max 16).
+- `ArtCNNUpscaler` (`Video/ArtCNNUpscaler.swift`) extracts luma with 8-pixel edge-replication padding (so
+  7-layer `SamePadding` produces zero border darkening), runs the CoreML ANE model, crops and executes the
+  2× DCR Depth-to-Space merge on Metal, caches the last 2 upscaled surfaces by `IOSurfaceID` (so ASS subtitle
+  recomposition skips ANE), warms up the ANE off-thread during model load, and steps down `C4F32* → C4F16*`
+  (then bypass) if a rolling 48-frame budget watchdog exceeds 88% of frame time.
+- `VideoDitherer.dither(_:outputSize:debandRangeScale:frameInterval:overlay:)` consumes the upscaled luma
+  texture directly, resampling to `outputSize` via 5-tap Catmull-Rom when non-2× (or exact 1:1 read when
+  equal), and composes chroma, debanding, dithering, and optional subtitle overlay in the single render pass.
+- Engages only for SDR sources ≤ 1920×1080 when output exceeds source by > 5% (`VideoDitherer.shouldUpscale`).
+  HDR and Dolby Vision pass through untouched.
+- Wired on both the software route (`SoftwarePlaybackHost.ditheredFrameHandler`) and available to host
+  compositors (`VideoDitherer`). nil (the default) leaves upstream behaviour unchanged.

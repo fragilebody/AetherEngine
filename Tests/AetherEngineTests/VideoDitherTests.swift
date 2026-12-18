@@ -93,6 +93,12 @@ struct VideoDitherOptionsTests {
         #expect(!SessionOptionCorrection.loadIdentityFields.contains("videoDeband"))
     }
 
+    @Test func upscaleLoadOptionIsOffByDefaultAndATuningField() {
+        #expect(LoadOptions().videoUpscale == nil)
+        #expect(SessionOptionCorrection.knownFields.contains("videoUpscale"))
+        #expect(!SessionOptionCorrection.loadIdentityFields.contains("videoUpscale"))
+    }
+
     /// The Swift struct is copied into the shader's constant buffer byte for byte.
     @Test func shaderParamsLayoutMatchesTheShader() {
         #expect(MemoryLayout<DitherShaderParams>.offset(of: \.chromaOffset) == 32)
@@ -103,8 +109,9 @@ struct VideoDitherOptionsTests {
         #expect(MemoryLayout<DitherShaderParams>.offset(of: \.debandRange) == 72)
         #expect(MemoryLayout<DitherShaderParams>.offset(of: \.overlayRect) == 80)
         #expect(MemoryLayout<DitherShaderParams>.offset(of: \.overlayUVScale) == 96)
-        #expect(MemoryLayout<DitherShaderParams>.offset(of: \.overlayEnabled) == 104)
-        #expect(MemoryLayout<DitherShaderParams>.stride == 112)
+        #expect(MemoryLayout<DitherShaderParams>.offset(of: \.outputSize) == 104)
+        #expect(MemoryLayout<DitherShaderParams>.offset(of: \.overlayEnabled) == 112)
+        #expect(MemoryLayout<DitherShaderParams>.stride == 128)
     }
 
     /// mpv's threshold 48 is 48 / 16384 of the code range, its grain 32 is 32 / 8192; here they are in units

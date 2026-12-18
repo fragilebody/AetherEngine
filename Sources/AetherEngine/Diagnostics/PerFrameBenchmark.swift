@@ -109,6 +109,10 @@ struct PerFrameBenchmark {
         for upscaleCase in UpscaleCase.allCases {
             results.append(includesGPU ? upscale(upscaleCase) : Self.skipped(upscaleCase.rawValue, "not requested"))
         }
+        for variant in [VideoUpscaleOptions.Variant.c4f16, .c4f32] {
+            let name = "artcnn: 1080p to 2160p, \(variant.rawValue), 10-bit wall time"
+            results.append(includesGPU ? artCNN(name: name, variant: variant) : Self.skipped(name, "not requested"))
+        }
         return PerFrameBenchmarkReport(device: Self.deviceName(), os: ProcessInfo.processInfo.operatingSystemVersionString,
                                        width: width, height: height, results: results)
     }
@@ -278,6 +282,46 @@ struct PerFrameBenchmark {
             medianMicroseconds: result.medianMicroseconds, p95Microseconds: result.p95Microseconds,
             p99Microseconds: result.p99Microseconds, maxMicroseconds: result.maxMicroseconds, note: note)
         #endif
+    }
+
+    private func artCNN(name: String, variant: VideoUpscaleOptions.Variant) -> PerFrameBenchmarkResult {
+        guard let frame = Self.makeFrame(width: 1920, height: 1080,
+                                         format: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange),
+              let ditherer = VideoDitherer(options: VideoDitherOptions(algorithm: .fruit, depth: .bits(10)),
+                                           deband: nil, upscale: VideoUpscaleOptions(variant: variant),
+                                           device: nil, synchronousMatrix: true, synchronousUpscaler: true)
+        else { return Self.skipped(name, "ArtCNN ditherer could not be built") }
+        // Warm up model compile/load + first frame.
+        guard ditherer.dither(frame, outputSize: (3840, 2160)) != nil else {
+            return Self.skipped(name, "ArtCNN first frame failed")
+        }
+        var aneUs: [Double] = []
+        var gpuUs: [Double] = []
+        let benchIterations = min(iterations, 25)
+        var samples: [Double] = []
+        samples.reserveCapacity(benchIterations)
+        // Allocate 3 distinct P010 buffers so every iteration busts the 2-slot IOSurface recompose cache.
+        let frames = (0..<3).compactMap { _ in
+            Self.makeFrame(width: 1920, height: 1080, format: kCVPixelFormatType_420YpCbCr10BiPlanarVideoRange)
+        }
+        guard frames.count == 3 else { return Self.skipped(name, "could not allocate 3 P010 frames") }
+        for i in 0..<benchIterations {
+            let f = frames[i % frames.count]
+            let start = DispatchTime.now().uptimeNanoseconds
+            _ = ditherer.dither(f, outputSize: (3840, 2160))
+            samples.append(Double(DispatchTime.now().uptimeNanoseconds - start) / 1_000)
+            aneUs.append(ditherer.lastANESeconds * 1_000_000)
+            gpuUs.append(ditherer.lastGPUSeconds * 1_000_000)
+        }
+        samples.sort(); aneUs.sort(); gpuUs.sort()
+        let note = String(format: "ANE median %.0f us; GPU median %.0f us",
+                          aneUs[aneUs.count / 2], gpuUs[gpuUs.count / 2])
+        return PerFrameBenchmarkResult(
+            name: name, iterations: benchIterations,
+            minMicroseconds: samples[0], medianMicroseconds: samples[samples.count / 2],
+            p95Microseconds: samples[min(samples.count - 1, Int(Double(samples.count) * 0.95))],
+            p99Microseconds: samples[min(samples.count - 1, Int(Double(samples.count) * 0.99))],
+            maxMicroseconds: samples[samples.count - 1], note: note)
     }
 
     /// "1280x720 -> ML 2x 2560x1440 -> MetalFX 3840x2160": the steps of a plan, for the note.

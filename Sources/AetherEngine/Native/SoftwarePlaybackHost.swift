@@ -225,6 +225,8 @@ final class SoftwarePlaybackHost {
 
     /// `LoadOptions.videoDeband`, set with `videoDither`; non-nil debands every SDR frame.
     var videoDeband: VideoDebandOptions?
+    /// `LoadOptions.videoUpscale`, set with `videoDither`; non-nil upscales SDR frames <= 1080p via ArtCNN.
+    var videoUpscale: VideoUpscaleOptions?
 
     /// The pass built for `videoDither` and `videoDeband`, nil when none was.
     private(set) var frameDitherer: VideoDitherer?
@@ -1279,28 +1281,45 @@ final class SoftwarePlaybackHost {
         return handler
     }
 
-    /// `handler` behind the dither pass when `videoDither` or `videoDeband` is set and the pass builds, else
-    /// unchanged. It runs last, on the frame the display layer gets (after the upscale stage). Never for the
-    /// dual-layer decoder, whose frames are HDR; the pass itself returns HDR frames untouched.
+    /// `handler` behind the dither/deband/upscale pass when any of `videoDither`, `videoDeband`, or
+    /// `videoUpscale` is set and the pass builds, else unchanged. It runs last, on the frame the display
+    /// layer gets (after any legacy upscale stage). Never for the dual-layer decoder, whose frames are HDR;
+    /// the pass itself returns HDR frames untouched.
     func ditheredFrameHandler(
         _ handler: @escaping DecodedFrameHandler,
-        decoder: any VideoDecodingPipeline
+        decoder: any VideoDecodingPipeline,
+        frameRate: Double? = nil
     ) -> DecodedFrameHandler {
         frameDitherer = nil
-        guard videoDither != nil || videoDeband != nil, !Self.isDualLayer(decoder) else { return handler }
-        // Deband alone rounds at the default depth instead of dithering.
+        guard videoDither != nil || videoDeband != nil || videoUpscale != nil, !Self.isDualLayer(decoder) else { return handler }
+        // Deband or upscale alone rounds at the default depth instead of dithering.
         let options = videoDither ?? VideoDitherOptions(algorithm: .none)
-        guard let stage = VideoDitherer(options: options, deband: videoDeband) else {
+        let upscale = upscalePlan == nil ? videoUpscale : nil
+        guard let stage = VideoDitherer(options: options, deband: videoDeband, upscale: upscale) else {
             EngineLog.emit("[Dither] not built: no Metal device, frames are delivered as decoded", category: .swPlayback)
             return handler
         }
         frameDitherer = stage
-        // Frames the upscale stage enlarged keep the deband radius in source pixels.
         let sourceHeight = upscalePlan?.sourceHeight ?? 0
+        let frameInterval = frameRate.flatMap { $0.isFinite && $0 > 0 ? 1 / $0 : nil }
+        let displaySize = DisplayPixelSize.current()
         return DitheringFrameHandler.wrap(handler) { buffer in
+            let width = CVPixelBufferGetWidth(buffer)
             let height = CVPixelBufferGetHeight(buffer)
+            let outputSize: (width: Int, height: Int)?
+            if upscale != nil, let displaySize, displaySize.width > 0, displaySize.height > 0,
+               ArtCNNUpscaler.shouldUpscale(sourceWidth: width, sourceHeight: height,
+                                            outputWidth: Int(displaySize.width), outputHeight: Int(displaySize.height)) {
+                // Target 2x source, capped at 2160p height (and fitted to the display's pixel box).
+                let maxH = min(Double(height * 2), min(Double(displaySize.height), 2160))
+                let outH = max(2, (Int(maxH.rounded(.down))) & ~1)
+                let outW = max(2, (Int((Double(outH) * Double(width) / Double(height)).rounded(.down))) & ~1)
+                outputSize = (outW, outH)
+            } else {
+                outputSize = nil
+            }
             let scale = sourceHeight > 0 ? max(1, Double(height) / Double(sourceHeight)) : 1
-            return stage.dither(buffer, debandRangeScale: scale)
+            return stage.dither(buffer, outputSize: outputSize, debandRangeScale: scale, frameInterval: frameInterval)
         }
     }
 
@@ -1559,9 +1578,10 @@ final class SoftwarePlaybackHost {
             self.presentFirstFrameUnderPause(pts: ptsSeconds, generation: self.decodeGeneration)
         }
 
+        let detectedFPS = AetherEngine.detectFrameRate(stream: vStream)
         let onFrame = upscaledFrameHandler(
-            ditheredFrameHandler(baseOnFrame, decoder: videoDecoder),
-            decoder: videoDecoder, frameRate: AetherEngine.detectFrameRate(stream: vStream))
+            ditheredFrameHandler(baseOnFrame, decoder: videoDecoder, frameRate: detectedFPS),
+            decoder: videoDecoder, frameRate: detectedFPS)
 
         if vStream.pointee.codecpar?.pointee.codec_id == AV_CODEC_ID_VP9 {
             let opened = try VideoDecoderOpener.openPreferredOrFallback(

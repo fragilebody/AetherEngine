@@ -102,11 +102,13 @@ let package = Package(
             resources: [
                 .copy("Resources/silent-atmos.mp4"),
                 .copy("Resources/PrivacyInfo.xcprivacy"),
+                .copy("Resources/ArtCNN"),
             ],
             linkerSettings: [
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("AVKit"),
                 .linkedFramework("CoreMedia"),
+                .linkedFramework("CoreML"),
                 .linkedFramework("CoreVideo"),
                 .linkedFramework("VideoToolbox"),
                 .linkedFramework("AudioToolbox"),

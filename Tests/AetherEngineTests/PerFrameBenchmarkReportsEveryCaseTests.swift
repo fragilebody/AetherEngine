@@ -28,6 +28,8 @@ struct PerFrameBenchmarkReportsEveryCaseTests {
             "upscale: 720p to 2160p, MetalFX only, wall time",
             "upscale: 1080p to 2160p, line art, wall time",
             "upscale: 1080p to 2160p, line art with restore, wall time",
+            "artcnn: 1080p to 2160p, c4f16, 10-bit wall time",
+            "artcnn: 1080p to 2160p, c4f32, 10-bit wall time",
         ])
         // A case either ran with ordered numbers or was skipped with a reason.
         let consistent = report.results.allSatisfy { result in
@@ -38,7 +40,7 @@ struct PerFrameBenchmarkReportsEveryCaseTests {
                     && result.p99Microseconds <= result.maxMicroseconds
         }
         #expect(consistent)
-        let gpuSkipped = report.results.filter { $0.name.hasPrefix("chain:") || $0.name.hasPrefix("upscale:") }
+        let gpuSkipped = report.results.filter { $0.name.hasPrefix("chain:") || $0.name.hasPrefix("upscale:") || $0.name.hasPrefix("artcnn:") }
             .allSatisfy { $0.iterations == 0 }
         #expect(gpuSkipped)
         #expect(report.width == 64)

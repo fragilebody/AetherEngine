@@ -34,6 +34,8 @@ struct DitherShaderParams {
     var overlayRect: SIMD4<Float> = .zero
     /// The part of the overlay texture its picture covers, from the texture's top-left corner.
     var overlayUVScale: SIMD2<Float> = SIMD2(1, 1)
+    /// Render target size in pixels (equals `yTex` size when not scaling).
+    var outputSize: SIMD2<Float> = .zero
     /// 0 is no overlay.
     var overlayEnabled: UInt32 = 0
 }
@@ -63,6 +65,7 @@ enum DitherShaderSource {
         float debandRange;
         float4 overlayRect;
         float2 overlayUVScale;
+        float2 outputSize;
         uint overlayEnabled;
     };
 
@@ -89,13 +92,52 @@ enum DitherShaderSource {
         return float3(state) * (1.0 / 4294967295.0);
     }
 
-    // Normalised (Y', Cb, Cr) at a position in luma pixels, clamped to the frame. Chroma sits around 0.
+    // 5-tap Catmull-Rom cubic resample of luma when render target size differs from luma texture size
+    // (e.g. 720p->1440p upscaled to 2160p, or 4K supersampled to a Retina window).
+    static float sampleLumaCubic(texture2d<float> tex, float2 uv, float2 texSize) {
+        constexpr sampler linearSampler(coord::normalized, filter::linear, address::clamp_to_edge);
+        float2 pos = uv * texSize;
+        float2 tc1 = floor(pos - 0.5) + 0.5;
+        float2 f = pos - tc1;
+        float2 f2 = f * f;
+        float2 f3 = f2 * f;
+
+        float2 w0 = f2 - 0.5 * (f3 + f);
+        float2 w1 = 1.5 * f3 - 2.5 * f2 + 1.0;
+        float2 w3 = 0.5 * (f3 - f2);
+        float2 w2 = 1.0 - w0 - w1 - w3;
+
+        float2 w12 = w1 + w2;
+        float2 tc0 = (tc1 - 1.0) / texSize;
+        float2 tc3 = (tc1 + 2.0) / texSize;
+        float2 tc12 = (tc1 + w2 / w12) / texSize;
+
+        float s = 0.0;
+        s += tex.sample(linearSampler, float2(tc12.x, tc0.y)).r  * (w12.x * w0.y);
+        s += tex.sample(linearSampler, float2(tc0.x,  tc12.y)).r * (w0.x  * w12.y);
+        s += tex.sample(linearSampler, float2(tc12.x, tc12.y)).r * (w12.x * w12.y);
+        s += tex.sample(linearSampler, float2(tc3.x,  tc12.y)).r * (w3.x  * w12.y);
+        s += tex.sample(linearSampler, float2(tc12.x, tc3.y)).r  * (w12.x * w3.y);
+        float wSum = w12.x * (w0.y + w12.y + w3.y) + (w0.x + w3.x) * w12.y;
+        return s / wSum;
+    }
+
+    // Normalised (Y', Cb, Cr) at a position in output pixels, clamped to the frame. Chroma sits around 0.
     static float3 readYCC(float2 position, constant DitherParams &p,
                           texture2d<float> yTex, texture2d<float> cTex, float2 lumaSize, float2 chromaSize) {
         constexpr sampler chromaSampler(coord::normalized, filter::linear, address::clamp_to_edge);
-        float2 q = clamp(position, float2(0.0), lumaSize - 0.5);
-        float y = yTex.read(uint2(q)).r * p.yScale + p.yOffset;
-        float2 uv = q / lumaSize + p.chromaOffset / chromaSize;
+        float2 outSize = (p.outputSize.x > 0.0 && p.outputSize.y > 0.0) ? p.outputSize : lumaSize;
+        float2 q = clamp(position, float2(0.0), outSize - 0.5);
+        float y;
+        float2 uv;
+        if (all(uint2(outSize) == uint2(lumaSize))) {
+            y = yTex.read(uint2(q)).r * p.yScale + p.yOffset;
+            uv = q / lumaSize + p.chromaOffset / chromaSize;
+        } else {
+            float2 normUV = q / outSize;
+            y = saturate(sampleLumaCubic(yTex, normUV, lumaSize) * p.yScale + p.yOffset);
+            uv = normUV + p.chromaOffset / chromaSize;
+        }
         float2 c = cTex.sample(chromaSampler, uv).rg * p.cScale + p.cOffset;
         return float3(y, c);
     }
