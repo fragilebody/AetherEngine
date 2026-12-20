@@ -8,7 +8,7 @@ import Testing
 @Suite("ArtCNN upscaler")
 struct ArtCNNUpscalerTests {
 
-    @Test(arguments: VideoUpscaleOptions.Variant.allCases)
+    @Test(arguments: VideoUpscaleOptions.Variant.allCases.filter { !$0.isTomori })
     func loadsBundledWeightsForEveryVariant(_ variant: VideoUpscaleOptions.Variant) throws {
         let weights = try ArtCNNModelBuilder.loadWeights(for: variant)
         #expect(weights.filters == variant.filters)

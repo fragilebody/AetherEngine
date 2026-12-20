@@ -13,6 +13,7 @@ let package = Package(
     products: [
         .library(
             name: "AetherEngine",
+            type: .dynamic,
             targets: ["AetherEngine"]
         ),
         .library(

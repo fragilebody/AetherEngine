@@ -40,6 +40,17 @@ struct DitherShaderParams {
     var overlayEnabled: UInt32 = 0
 }
 
+/// Layout matches `TomoriMergeParams` in `tomori_dither_fragment`.
+struct TomoriMergeShaderParams {
+    var srcSize: SIMD2<Float>
+    var outHeight: UInt32
+    var outRowStrideHalfs: UInt32
+    var pad4kLeft: UInt32
+    var pad4kTop: UInt32
+    var d2sShift: UInt32
+    var _pad: UInt32 = 0
+}
+
 /// One pass: bi-planar Y'CbCr, optionally debanded (libplacebo's `pl_shader_deband`, which mpv's `--deband`
 /// runs), to R'G'B' at full precision, then mpv's dither to the output's bit depth. SDR only, so the
 /// conversion is the plain matrix on the coded (gamma) values, where mpv dithers too. An overlay
@@ -190,6 +201,112 @@ enum DitherShaderSource {
             constexpr sampler overlaySampler(coord::normalized, filter::linear, address::clamp_to_edge);
             float2 uv = (in.position.xy - p.overlayRect.xy) / (p.overlayRect.zw - p.overlayRect.xy) * p.overlayUVScale;
             float4 o = overlay.sample(overlaySampler, uv);
+            rgb = saturate(o.rgb + rgb * (1.0 - o.a));
+        }
+
+        float bias = p.biasCentre;
+        uint n = p.matrixSize;
+        if (n > 0) {
+            uint2 m = pos % n;
+            if (p.phase >= 4) { m.x = n - 1 - m.x; }
+            switch (p.phase & 3) {
+                case 1: m = uint2(n - 1 - m.y, m.x); break;
+                case 2: m = uint2(n - 1 - m.x, n - 1 - m.y); break;
+                case 3: m = uint2(m.y, n - 1 - m.x); break;
+                default: break;
+            }
+            bias += matrix.read(m).r;
+        }
+        rgb = floor(rgb * p.steps + bias) / p.steps;
+        return float4(rgb, 1.0);
+    }
+
+    struct TomoriMergeParams {
+        float2 srcSize;
+        uint outHeight;
+        uint outRowStrideHalfs;
+        uint pad4kLeft;
+        uint pad4kTop;
+        uint d2sShift;
+        uint _pad;
+    };
+
+    static float3 readTomoriDelta(uint2 pos2x, constant TomoriMergeParams &tm, device const half *buf) {
+        uint2 p4k = pos2x + uint2(tm.pad4kLeft, tm.pad4kTop);
+        uint shift = tm.d2sShift;
+        uint mask = (1u << shift) - 1u;
+        uint subCount = 1u << (shift * 2u);
+        uint sx = p4k.x >> shift;
+        uint sy = p4k.y >> shift;
+        uint sub = ((p4k.y & mask) << shift) | (p4k.x & mask);
+        uint planeStride = tm.outHeight * tm.outRowStrideHalfs;
+        uint idx = sy * tm.outRowStrideHalfs + sx;
+        return float3(
+            float(buf[sub * planeStride + idx]),
+            float(buf[(subCount + sub) * planeStride + idx]),
+            float(buf[(2u * subCount + sub) * planeStride + idx])
+        );
+    }
+
+    // Fused single 4K pass for Tomori: 4x Depth-to-Space delta + hardware bilinear 2x base_rgb
+    // (exact PyTorch align_corners=False match via fragment pixel-center in.position.xy / outSize)
+    // + PRNG debandGrain + 4K ASS overlay + fruit/ordered dither -> 8/10-bit RGB.
+    fragment float4 tomori_dither_fragment(DitherVertex in [[stage_in]],
+                                           constant DitherParams &p [[buffer(0)]],
+                                           constant TomoriMergeParams &tm [[buffer(1)]],
+                                           device const half *tomoriOut [[buffer(2)]],
+                                           texture2d<float> yTex [[texture(0)]],
+                                           texture2d<float> cTex [[texture(1)]],
+                                           texture2d<float> matrix [[texture(2)]],
+                                           texture2d<float> overlay [[texture(3)]]) {
+        constexpr sampler linearSampler(coord::normalized, filter::linear, address::clamp_to_edge);
+        uint2 pos = uint2(in.position.xy);
+        float2 lumaSize = float2(yTex.get_width(), yTex.get_height());
+        float2 chromaSize = float2(cTex.get_width(), cTex.get_height());
+        float2 outSize = (p.outputSize.x > 0.0 && p.outputSize.y > 0.0) ? p.outputSize : (tm.srcSize * 2.0);
+        float2 normUV = clamp(in.position.xy, float2(0.0), outSize - 0.5) / outSize;
+
+        // Hardware bilinear Y'CbCr -> base_rgb (mathematically identical to bilinear 2x RGB for affine matrix).
+        float y = yTex.sample(linearSampler, normUV).r * p.yScale + p.yOffset;
+        float2 c = cTex.sample(linearSampler, normUV + p.chromaOffset / chromaSize).rg * p.cScale + p.cOffset;
+        float kg = 1.0 - p.kr - p.kb;
+        float br = y + 2.0 * (1.0 - p.kr) * c.y;
+        float bb = y + 2.0 * (1.0 - p.kb) * c.x;
+        float bg = (y - p.kr * br - p.kb * bb) / kg;
+        float3 baseRGB = saturate(float3(br, bg, bb));
+
+        // 4x Depth-to-Space residual delta (exact 1-tap at 2x, 4-tap bilinear when scaled to non-2x window).
+        float2 size2x = tm.srcSize * 2.0;
+        float3 delta;
+        if (all(uint2(outSize) == uint2(size2x))) {
+            delta = readTomoriDelta(min(pos, uint2(size2x) - 1u), tm, tomoriOut);
+        } else {
+            float2 p2 = normUV * size2x - 0.5;
+            float2 p2f = floor(p2);
+            float2 f = p2 - p2f;
+            int2 maxIdx = int2(size2x) - 1;
+            uint2 c00 = uint2(clamp(int2(p2f),              int2(0), maxIdx));
+            uint2 c10 = uint2(clamp(int2(p2f) + int2(1, 0), int2(0), maxIdx));
+            uint2 c01 = uint2(clamp(int2(p2f) + int2(0, 1), int2(0), maxIdx));
+            uint2 c11 = uint2(clamp(int2(p2f) + int2(1, 1), int2(0), maxIdx));
+            float3 d0 = mix(readTomoriDelta(c00, tm, tomoriOut), readTomoriDelta(c10, tm, tomoriOut), f.x);
+            float3 d1 = mix(readTomoriDelta(c01, tm, tomoriOut), readTomoriDelta(c11, tm, tomoriOut), f.x);
+            delta = mix(d0, d1, f.y);
+        }
+
+        float3 rgb = saturate(baseRGB + delta);
+
+        // PRNG deband grain applied at 4K after ANE so ANE never sees random per-frame noise.
+        if (p.debandGrain.x > 0.0) {
+            uint3 state = uint3(pos, p.frameIndex);
+            float gAmt = p.debandGrain.x;
+            rgb = saturate(rgb + min(rgb, float3(gAmt)) * (prng(state) - 0.5));
+        }
+        rgb = select(rgb, float3(0.0), rgb < float3(1e-5));
+
+        if (p.overlayEnabled != 0 && all(in.position.xy >= p.overlayRect.xy) && all(in.position.xy < p.overlayRect.zw)) {
+            float2 oUV = (in.position.xy - p.overlayRect.xy) / (p.overlayRect.zw - p.overlayRect.xy) * p.overlayUVScale;
+            float4 o = overlay.sample(linearSampler, oUV);
             rgb = saturate(o.rgb + rgb * (1.0 - o.a));
         }
 

@@ -138,8 +138,12 @@ public final class VideoDitherer: @unchecked Sendable {
     private let noOverlay: MTLTexture
     private let queue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
-    /// Optional ArtCNN ANE 2x luma upscaler.
-    let upscaler: ArtCNNUpscaler?
+    private let tomoriPipeline: MTLRenderPipelineState
+    /// Optional ArtCNN ANE 2x luma upscaler (or fallback when Tomori steps down on high-fps streams).
+    private(set) var upscaler: ArtCNNUpscaler?
+    /// Optional Tomori ANE 2x full-RGB residual upscaler.
+    let tomoriUpscaler: TomoriUpscaler?
+    private let synchronousUpscaler: Bool
     /// The frame's planes and the output, kept per surface (`SurfaceTextureCache`): CoreVideo's cache
     /// made new ones every frame.
     private let textures: SurfaceTextureCache
@@ -180,6 +184,12 @@ public final class VideoDitherer: @unchecked Sendable {
         descriptor.colorAttachments[0].pixelFormat = bits >= 10 ? .bgr10a2Unorm : .bgra8Unorm
         guard let pipeline = try? device.makeRenderPipelineState(descriptor: descriptor) else { return nil }
 
+        let tomoriDesc = MTLRenderPipelineDescriptor()
+        tomoriDesc.vertexFunction = library.makeFunction(name: "dither_vertex")
+        tomoriDesc.fragmentFunction = library.makeFunction(name: "tomori_dither_fragment")
+        tomoriDesc.colorAttachments[0].pixelFormat = bits >= 10 ? .bgr10a2Unorm : .bgra8Unorm
+        guard let tomoriPipeline = try? device.makeRenderPipelineState(descriptor: tomoriDesc) else { return nil }
+
         var fruit: [Float]?
         if options.algorithm == .fruit {
             fruit = synchronousMatrix ? DitherMatrix.cachedFruit(sizeLog2: options.fruitSizeLog2)
@@ -198,8 +208,17 @@ public final class VideoDitherer: @unchecked Sendable {
         self.device = device
         self.queue = queue
         self.pipeline = pipeline
-        self.upscaler = upscale.flatMap {
-            ArtCNNUpscaler(options: $0, device: device, queue: queue, synchronousBuild: synchronousUpscaler)
+        self.tomoriPipeline = tomoriPipeline
+        self.synchronousUpscaler = synchronousUpscaler
+        if let upscale, upscale.variant.isTomori {
+            self.tomoriUpscaler = TomoriUpscaler(options: upscale, device: device, queue: queue,
+                                                 synchronousBuild: synchronousUpscaler)
+            self.upscaler = nil
+        } else {
+            self.tomoriUpscaler = nil
+            self.upscaler = upscale.flatMap {
+                ArtCNNUpscaler(options: $0, device: device, queue: queue, synchronousBuild: synchronousUpscaler)
+            }
         }
         self.textures = SurfaceTextureCache(device: device)
         self.matrix = first.texture
@@ -267,7 +286,8 @@ public final class VideoDitherer: @unchecked Sendable {
         if let outputSize, outputSize.width > 0, outputSize.height > 0 {
             targetW = max(2, outputSize.width & ~1)
             targetH = max(2, outputSize.height & ~1)
-        } else if upscaler != nil, width <= ArtCNNUpscaler.maxSourceWidth, height <= ArtCNNUpscaler.maxSourceHeight {
+        } else if (upscaler != nil || tomoriUpscaler != nil),
+                  width <= ArtCNNUpscaler.maxSourceWidth, height <= ArtCNNUpscaler.maxSourceHeight {
             targetW = width * 2
             targetH = height * 2
         } else {
@@ -296,10 +316,40 @@ public final class VideoDitherer: @unchecked Sendable {
         var upscaleGPU = 0.0
         var upscaleANE = 0.0
         var upscaleRan = false
-        if let upscaler,
-           ArtCNNUpscaler.shouldUpscale(sourceWidth: width, sourceHeight: height,
-                                        outputWidth: targetW, outputHeight: targetH) {
-            let surfaceID = CVPixelBufferGetIOSurface(buffer).map { IOSurfaceGetID($0.takeUnretainedValue()) }
+        var tomoriOut: TomoriUpscaler.Output?
+        var tomoriWallStart: UInt64 = 0
+
+        let wantUpscale = ArtCNNUpscaler.shouldUpscale(sourceWidth: width, sourceHeight: height,
+                                                       outputWidth: targetW, outputHeight: targetH)
+        let surfaceID = wantUpscale
+            ? CVPixelBufferGetIOSurface(buffer).map { IOSurfaceGetID($0.takeUnretainedValue()) }
+            : nil
+
+        if wantUpscale, let tomoriUpscaler {
+            // If Tomori stepped down to ArtCNN Fast (e.g. 60fps stream), lazily promote the ArtCNN fallback.
+            if let fallbackVariant = tomoriUpscaler.fallbackArtCNNVariant {
+                if upscaler == nil {
+                    upscaler = ArtCNNUpscaler(options: VideoUpscaleOptions(variant: fallbackVariant),
+                                              device: device, queue: queue,
+                                              synchronousBuild: synchronousUpscaler)
+                }
+            } else {
+                tomoriWallStart = DispatchTime.now().uptimeNanoseconds
+                let sourceDebandRange = Float(deband.map { min(max($0.range, 1), 64) } ?? 0)
+                if let out = tomoriUpscaler.upscale(
+                    luma: nativeLuma, chroma: chroma, surfaceID: surfaceID,
+                    width: width, height: height, params: params,
+                    debandRangeSourcePx: sourceDebandRange, frameInterval: frameInterval
+                ) {
+                    tomoriOut = out
+                    upscaleGPU = out.gpuSeconds
+                    upscaleANE = out.aneSeconds
+                    upscaleRan = true
+                }
+            }
+        }
+
+        if wantUpscale, tomoriOut == nil, let upscaler {
             if let upscaled = upscaler.upscale(luma: nativeLuma, surfaceID: surfaceID,
                                                width: width, height: height,
                                                yScale: params.yScale, yOffset: params.yOffset,
@@ -332,17 +382,41 @@ public final class VideoDitherer: @unchecked Sendable {
         pass.colorAttachments[0].loadAction = .dontCare
         pass.colorAttachments[0].storeAction = .store
         guard let encoder = commands.makeRenderCommandEncoder(descriptor: pass) else { return failed("no render encoder") }
-        encoder.setRenderPipelineState(pipeline)
-        encoder.setFragmentBytes(&params, length: MemoryLayout<DitherShaderParams>.stride, index: 0)
-        encoder.setFragmentTexture(activeLuma, index: 0)
-        encoder.setFragmentTexture(chroma, index: 1)
-        encoder.setFragmentTexture(matrix, index: 2)
-        encoder.setFragmentTexture(placed?.texture ?? noOverlay, index: 3)
+        if let tomoriOut {
+            var mergeParams = TomoriMergeShaderParams(
+                srcSize: SIMD2(Float(width), Float(height)),
+                outHeight: UInt32(tomoriOut.outHeight),
+                outRowStrideHalfs: UInt32(tomoriOut.outRowStrideHalfs),
+                pad4kLeft: UInt32(tomoriOut.layout.padLeft * 2),
+                pad4kTop: UInt32(tomoriOut.layout.padTop * 2),
+                d2sShift: tomoriOut.d2sShift
+            )
+            encoder.setRenderPipelineState(tomoriPipeline)
+            encoder.setFragmentBytes(&params, length: MemoryLayout<DitherShaderParams>.stride, index: 0)
+            encoder.setFragmentBytes(&mergeParams, length: MemoryLayout<TomoriMergeShaderParams>.stride, index: 1)
+            encoder.setFragmentBuffer(tomoriOut.deltaBuffer, offset: 0, index: 2)
+            encoder.setFragmentTexture(nativeLuma, index: 0)
+            encoder.setFragmentTexture(chroma, index: 1)
+            encoder.setFragmentTexture(matrix, index: 2)
+            encoder.setFragmentTexture(placed?.texture ?? noOverlay, index: 3)
+        } else {
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setFragmentBytes(&params, length: MemoryLayout<DitherShaderParams>.stride, index: 0)
+            encoder.setFragmentTexture(activeLuma, index: 0)
+            encoder.setFragmentTexture(chroma, index: 1)
+            encoder.setFragmentTexture(matrix, index: 2)
+            encoder.setFragmentTexture(placed?.texture ?? noOverlay, index: 3)
+        }
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
         commands.commit()
-        // Waited for here, so `buffer` and `output` (which hold the surfaces) outlive the GPU's use of them.
+        // Waited for here, so `buffer`, `output`, and `tomoriOut.backingOwner` outlive GPU use.
         commands.waitUntilCompleted()
+        if let tomoriOut, !tomoriOut.cached, let tomoriUpscaler {
+            let totalWall = Double(DispatchTime.now().uptimeNanoseconds - tomoriWallStart) / 1_000_000_000
+            tomoriUpscaler.recordFrameDuration(totalWall, frameInterval: frameInterval, width: width, height: height)
+        }
+        _ = tomoriOut?.backingOwner
         _lastGPUSeconds = upscaleGPU + max(0, commands.gpuEndTime - commands.gpuStartTime)
         _lastANESeconds = upscaleANE
         _lastUpscaleActive = upscaleRan

@@ -4,10 +4,10 @@ import Foundation
 import IOSurface
 import Metal
 
-/// Real-time 2x luma upscaling options using ArtCNN (MIT, Artoriuz/ArtCNN) executed on the Apple Neural Engine.
+/// Real-time 2x neural upscaling options (ArtCNN or Tomori) executed on the Apple Neural Engine.
 public struct VideoUpscaleOptions: Sendable, Equatable, Hashable {
 
-    /// The ArtCNN C4 model variant.
+    /// The neural upscaler model variant.
     public enum Variant: String, Sendable, CaseIterable, Hashable {
         /// 4 layers, 16 filters (~12k params): fast, 60 fps capable at 1080p -> 4K.
         case c4f16
@@ -15,24 +15,49 @@ public struct VideoUpscaleOptions: Sendable, Equatable, Hashable {
         case c4f16DS
         /// C4F16 trained to denoise and soften.
         case c4f16DN
-        /// 4 layers, 32 filters (~48k params): higher quality, 24+ fps at 1080p -> 4K on M2 Pro+ ANE.
+        /// 4 layers, 32 filters (~48k params): higher quality 2x luma doubler (24+ fps at 1080p -> 4K on ANE).
         case c4f32
         /// C4F32 trained to denoise and sharpen.
         case c4f32DS
         /// C4F32 trained to denoise and soften.
         case c4f32DN
+        /// Tomori Ultra (RGB 3-scale UNet 64/128/192, ~1.55M params, ~29 ms on M2 Pro ANE).
+        case tomoriUltra
+        /// Tomori Quality (RGB 3-scale UNet 64/96/160, ~1.07M params): lighter Tomori (~25 ms on M2 Pro ANE).
+        case tomoriQuality
 
-        /// Filter count per hidden layer (16 or 32).
+        /// True for full-RGB Tomori UNet variants (vs luma-only ArtCNN variants).
+        public var isTomori: Bool {
+            switch self {
+            case .tomoriUltra, .tomoriQuality: true
+            case .c4f16, .c4f16DS, .c4f16DN, .c4f32, .c4f32DS, .c4f32DN: false
+            }
+        }
+
+        /// Filter count per hidden layer for ArtCNN variants (16 or 32; 0 for Tomori).
         public var filters: Int {
             switch self {
             case .c4f16, .c4f16DS, .c4f16DN: 16
             case .c4f32, .c4f32DS, .c4f32DN: 32
+            case .tomoriUltra, .tomoriQuality: 0
             }
         }
 
-        /// Lightweight sibling for automatic step-down when a C4F32 variant overruns (e.g., 60 fps sources).
+        /// Channel widths `(c1, c2, c3)` for Tomori UNet variants; nil for ArtCNN.
+        public var tomoriChannels: (Int, Int, Int)? {
+            switch self {
+            case .tomoriUltra: (64, 128, 192)
+            case .tomoriQuality: (64, 96, 160)
+            case .c4f16, .c4f16DS, .c4f16DN, .c4f32, .c4f32DS, .c4f32DN: nil
+            }
+        }
+
+        /// Lightweight sibling for automatic step-down when a heavy variant overruns (e.g., 60 fps sources).
         public var stepDownVariant: Variant? {
             switch self {
+            case .tomoriUltra:
+                TomoriModelBuilder.isBundled(.tomoriQuality) ? .tomoriQuality : .c4f16
+            case .tomoriQuality: .c4f16
             case .c4f32: .c4f16
             case .c4f32DS: .c4f16DS
             case .c4f32DN: .c4f16DN
@@ -48,14 +73,19 @@ public struct VideoUpscaleOptions: Sendable, Equatable, Hashable {
             case .c4f32: "ArtCNN_C4F32"
             case .c4f32DS: "ArtCNN_C4F32_DS"
             case .c4f32DN: "ArtCNN_C4F32_DN"
+            case .tomoriUltra: "Tomori_Ultra"
+            case .tomoriQuality: "Tomori_Quality"
             }
         }
     }
 
     public var variant: Variant
+    /// Optional external path to a `.bin` weights file (used when weights are bundled outside AetherEngine).
+    public var weightsURL: URL?
 
-    public init(variant: Variant = .c4f32) {
+    public init(variant: Variant = .c4f32, weightsURL: URL? = nil) {
         self.variant = variant
+        self.weightsURL = weightsURL
     }
 }
 
