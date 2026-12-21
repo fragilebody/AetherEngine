@@ -909,6 +909,16 @@ public struct LoadOptions: Sendable, Equatable {
     /// it along with the watchdog.
     public var nativeRemoteHLSIngestFallback: Bool
 
+    /// Re-time the audio of a finished `nativeRemoteHLS` stream whose master serves audio as a
+    /// separate rendition (`EXT-X-MEDIA TYPE=AUDIO`) in MPEG-TS segments. AVPlayer follows every PES
+    /// timestamp of a demuxed audio rendition, and origins that remux from a 1 ms timebase stamp AAC
+    /// frames up to a millisecond off the sample count, which plays as constant crackle. With this
+    /// on, the master and its renditions come back through the local relay, which decrypts AES-128
+    /// audio segments and rewrites their PES timestamps onto the sample grid (`SplitAudioRetimer`).
+    /// Video segments are relayed as they are. Costs one master GET per finished remote-HLS load.
+    /// Default `true`.
+    public var remoteHLSSplitAudioRetiming: Bool
+
     /// Emit raw ASS event lines (`ReadOrder,Layer,Style,...,Text` including override tags) instead of plain-text extraction. Opt-in for hosts that render ASS styling themselves; pair with `TrackInfo.assHeader`. Only affects ASS / SSA codecs, on embedded and sidecar tracks alike: libavcodec normalises SubRip, WebVTT and mov_text through `ff_ass_add_rect` as well, so those carry an ASS payload the engine could emit but never does, and a session that mixes an ASS track with a SubRip one needs no reload to cross between them (AE#587). Default `false` (AetherEngine#30).
     public var preserveASSMarkup: Bool
 
@@ -1287,6 +1297,7 @@ public struct LoadOptions: Sendable, Equatable {
         clampsLiveResumeToWindow: Bool = true,
         nativeRemoteHLS: Bool = false,
         nativeRemoteHLSIngestFallback: Bool = true,
+        remoteHLSSplitAudioRetiming: Bool = true,
         preserveASSMarkup: Bool = false,
         prepareNativeSubtitles: Bool = false,
         eagerNativeSubtitleReaders: Bool = false,
@@ -1364,6 +1375,7 @@ public struct LoadOptions: Sendable, Equatable {
         self.clampsLiveResumeToWindow = clampsLiveResumeToWindow
         self.nativeRemoteHLS = nativeRemoteHLS
         self.nativeRemoteHLSIngestFallback = nativeRemoteHLSIngestFallback
+        self.remoteHLSSplitAudioRetiming = remoteHLSSplitAudioRetiming
         self.preserveASSMarkup = preserveASSMarkup
         self.prepareNativeSubtitles = prepareNativeSubtitles
         self.eagerNativeSubtitleReaders = eagerNativeSubtitleReaders

@@ -84,8 +84,23 @@ final class HLSOriginRelay: @unchecked Sendable {
     }
     private var _cappedFetchCount = 0
 
+    /// Whether demuxed audio renditions are re-timed on their way through (`SplitAudioRetimer`).
+    let retimesSplitAudio: Bool
+
+    /// Audio rendition playlists the masters this relay rewrote declared.
+    private var splitAudioPlaylists = Set<URL>()
+    /// Segments of those renditions, by absolute origin URL.
+    private var splitAudioSegments: [URL: SplitAudioSegment] = [:]
+    /// First audio timestamp of each discontinuity span, keyed by the span's first segment.
+    private var splitAudioAnchors: [URL: Int64] = [:]
+    private var splitAudioKeys: [URL: Data] = [:]
+    private var splitAudioRetimedCount = 0
+    private var splitAudioLoggedReasons = Set<String>()
+
     init(maximumHeldBodyBytes: Int = HLSOriginRelay.maximumHeldBodyBytes,
-         maximumPendingBytes: Int = HLSOriginRelay.maximumPendingBytes) {
+         maximumPendingBytes: Int = HLSOriginRelay.maximumPendingBytes,
+         retimesSplitAudio: Bool = false) {
+        self.retimesSplitAudio = retimesSplitAudio
         heldBodyLimit = maximumHeldBodyBytes
         pendingLimit = maximumPendingBytes
         let config = URLSessionConfiguration.ephemeral
@@ -337,6 +352,10 @@ final class HLSOriginRelay: @unchecked Sendable {
                 Response(status: 403, body: Data(), contentType: "text/plain", contentRange: nil))
         }
 
+        if retimesSplitAudio, let segment = splitAudioSegment(for: origin) {
+            return .answer(retimedAudio(origin: origin, segment: segment))
+        }
+
         switch fetch(origin: origin, headers: headers, range: range, sink: sink) {
         case .failed:
             return .answer(
@@ -427,7 +446,8 @@ final class HLSOriginRelay: @unchecked Sendable {
     /// engine makes. Without that, an origin metering the reader would be paced on one path and
     /// asked freely on this one, and a 429 answered to the player would never arm the pacer that
     /// the reader and the subtitle prefetcher already read.
-    private func fetch(origin: URL, headers: [String: String], range: String?, sink: Sink)
+    private func fetch(origin: URL, headers: [String: String], range: String?, sink: Sink,
+                       forceHold: Bool = false)
         -> Upstream
     {
         var request = URLRequest(engineURL: origin)
@@ -474,7 +494,7 @@ final class HLSOriginRelay: @unchecked Sendable {
         let declaredLength = http.expectedContentLength
         let isPlaylist = Self.looksLikePlaylist(url: origin, contentType: contentType)
         let isSuccess = (200..<300).contains(http.statusCode)
-        let mustHold = declaredLength < 0 || !isSuccess || isPlaylist
+        let mustHold = forceHold || declaredLength < 0 || !isSuccess || isPlaylist
         guard !mustHold else {
             let limit = isPlaylist ? min(Self.maximumHeldPlaylistBytes, heldBodyLimit) : heldBodyLimit
             guard let body = pump.awaitWholeBody(limit: limit) else {
@@ -543,6 +563,8 @@ final class HLSOriginRelay: @unchecked Sendable {
         _ playlist: String, relativeTo origin: URL, authority: String = "127.0.0.1",
         port: UInt16, token: String, absoluteOnly: Bool = false
     ) -> String {
+        var playlist = playlist
+        if retimesSplitAudio { playlist = noteSplitAudio(in: playlist, at: origin) }
         var discovered = Set<String>()
         let rewriteOne: (String) -> String = { raw in
             if absoluteOnly, URL(string: raw)?.host == nil { return raw }
@@ -576,6 +598,150 @@ final class HLSOriginRelay: @unchecked Sendable {
             stateLock.unlock()
         }
         return output.joined(separator: "\n")
+    }
+
+    // MARK: - Demuxed audio re-timing
+
+    /// Records the audio renditions a master declares, and turns one of those renditions' playlists
+    /// into the clear playlist the re-timed segments belong to. Anything else comes back unchanged.
+    private func noteSplitAudio(in playlist: String, at origin: URL) -> String {
+        let renditions = SplitAudioPlaylist.audioRenditionURLs(inMaster: playlist, masterURL: origin)
+        if !renditions.isEmpty {
+            stateLock.lock()
+            let isNew = !renditions.allSatisfy(splitAudioPlaylists.contains)
+            splitAudioPlaylists.formUnion(renditions)
+            stateLock.unlock()
+            if isNew { EngineLog.emit(
+                "[HLSOriginRelay] master declares \(renditions.count) demuxed audio rendition(s); "
+                    + "their MPEG-TS audio is re-timed onto the sample grid", category: .hlsServer) }
+            return playlist
+        }
+        stateLock.lock()
+        let isAudio = splitAudioPlaylists.contains(origin)
+        stateLock.unlock()
+        guard isAudio else { return playlist }
+        guard let prepared = SplitAudioPlaylist.prepare(playlist, playlistURL: origin) else {
+            EngineLog.emit(
+                "[HLSOriginRelay] audio rendition is not plain or AES-128 MPEG-TS; relayed as it is",
+                category: .hlsServer)
+            return playlist
+        }
+        // The key tags leave the playlist, so the rewrite below never sees their URIs; the relay
+        // fetches the keys itself and has to be allowed to.
+        let keyOrigins = Set(prepared.segments.values.compactMap { $0.keyURL.flatMap(Self.originKey(for:)) })
+        stateLock.lock()
+        splitAudioSegments.merge(prepared.segments) { _, new in new }
+        allowedOrigins.formUnion(keyOrigins)
+        stateLock.unlock()
+        return prepared.playlist
+    }
+
+    private func splitAudioSegment(for origin: URL) -> SplitAudioSegment? {
+        stateLock.lock(); defer { stateLock.unlock() }
+        return splitAudioSegments[origin]
+    }
+
+    /// One audio segment, whole, decrypted and re-timed. A segment the re-timer leaves alone is still
+    /// served clear, because its playlist no longer names a key.
+    private func retimedAudio(origin: URL, segment: SplitAudioSegment) -> Response {
+        guard var body = clearSegment(origin, segment) else {
+            return Response(status: 502, body: Data(), contentType: "text/plain", contentRange: nil)
+        }
+        let anchor = splitAudioAnchor(for: segment, currentURL: origin, currentBody: body)
+        let outcome = SplitAudioRetimer.retime(&body, anchor: anchor)
+        noteRetime(outcome)
+        return Response(status: 200, body: body, contentType: "video/mp2t", contentRange: nil)
+    }
+
+    private func clearSegment(_ url: URL, _ segment: SplitAudioSegment) -> Data? {
+        guard let fetched = heldBody(url) else { return nil }
+        guard let keyURL = segment.keyURL, let iv = segment.iv else { return fetched }
+        guard let key = splitAudioKey(keyURL) else { return nil }
+        guard let clear = HLSSegmentDecryptor.decryptAES128CBC(fetched, key: key, iv: iv) else {
+            EngineLog.emit("[HLSOriginRelay] audio segment did not decrypt with its AES-128 key",
+                           category: .hlsServer)
+            return nil
+        }
+        return clear
+    }
+
+    private func splitAudioKey(_ url: URL) -> Data? {
+        stateLock.lock()
+        let cached = splitAudioKeys[url]
+        stateLock.unlock()
+        if let cached { return cached }
+        guard let key = heldBody(url), key.count == 16 else {
+            EngineLog.emit("[HLSOriginRelay] audio key fetch failed or is not 16 bytes", category: .hlsServer)
+            return nil
+        }
+        stateLock.lock()
+        splitAudioKeys[url] = key
+        stateLock.unlock()
+        return key
+    }
+
+    /// The first timestamp of the segment's discontinuity span. Read off the span's first segment, which
+    /// is fetched once when playback starts anywhere after it (a resume, a seek).
+    private func splitAudioAnchor(for segment: SplitAudioSegment, currentURL: URL, currentBody: Data) -> Int64? {
+        stateLock.lock()
+        let known = splitAudioAnchors[segment.anchorURL]
+        let anchorSegment = splitAudioSegments[segment.anchorURL]
+        stateLock.unlock()
+        if let known { return known }
+        let anchor: Int64?
+        if segment.anchorURL == currentURL {
+            anchor = SplitAudioRetimer.firstAudioPTS(in: currentBody)
+        } else if let anchorSegment, let body = clearSegment(segment.anchorURL, anchorSegment) {
+            anchor = SplitAudioRetimer.firstAudioPTS(in: body)
+        } else {
+            anchor = nil
+        }
+        if let anchor {
+            stateLock.lock()
+            splitAudioAnchors[segment.anchorURL] = anchor
+            stateLock.unlock()
+        }
+        return anchor
+    }
+
+    private func noteRetime(_ outcome: SplitAudioRetimer.Outcome) {
+        stateLock.lock()
+        var line: String?
+        switch outcome {
+        case .retimed(let count, let largest):
+            splitAudioRetimedCount += 1
+            if splitAudioRetimedCount == 1 {
+                line = "first audio segment re-timed: \(count) PES, largest correction "
+                    + String(format: "%.2f ms", Double(largest) / 90)
+            }
+        case .alreadyOnGrid:
+            break
+        case .unchanged(let reason):
+            if splitAudioLoggedReasons.insert(reason).inserted {
+                line = "audio segment left as it was: \(reason)"
+            }
+        }
+        stateLock.unlock()
+        if let line { EngineLog.emit("[HLSOriginRelay] \(line)", category: .hlsServer) }
+    }
+
+    /// A whole body from an admitted origin, or nil. Media keys and audio segments are small, and both
+    /// have to be complete before anything can be done with them.
+    private func heldBody(_ url: URL) -> Data? {
+        guard let key = Self.originKey(for: url) else { return nil }
+        stateLock.lock()
+        let permitted = allowedOrigins.contains(key)
+        let headers = credentials.headers(for: url)
+        stateLock.unlock()
+        guard permitted else { return nil }
+        let discard = Sink(head: { _, _, _, _ in false }, body: { _ in false })
+        guard case .held(let fetched) = fetch(origin: url, headers: headers, range: nil, sink: discard,
+                                              forceHold: true),
+              (200..<300).contains(fetched.status) else {
+            EngineLog.emit("[HLSOriginRelay] audio fetch failed for \(url.host ?? "origin")", category: .hlsServer)
+            return nil
+        }
+        return fetched.body
     }
 
     /// Rewrites the `URI="..."` value a tag carries, which is how keys, maps, renditions and

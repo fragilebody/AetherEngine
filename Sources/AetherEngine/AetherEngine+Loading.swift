@@ -766,18 +766,27 @@ extension AetherEngine {
                 .filter { $0.value.isTextFormat }
                 .sorted { $0.key < $1.key }
                 .map { RemoteHLSSubtitleProvider.Track(externalID: $0.key, source: $0.value) }
+        // A finished program whose master serves audio as its own rendition gets that audio re-timed
+        // on the relay (`SplitAudioRetimer`), which costs one master GET to find out.
+        let mayRetimeAudio = options.remoteHLSSplitAudioRetiming && !options.isLive
         // Nothing to stand in for, so the origin is never asked.
-        guard !tracks.isEmpty || mayNeedRelay else { return nil }
+        guard !tracks.isEmpty || mayNeedRelay || mayRetimeAudio else { return nil }
         let needsRelay = mayNeedRelay
             ? await HLSOriginRelay.systemTrustRefuses(originURL, headers: options.httpHeaders)
             : false
+        let retimesAudio = mayRetimeAudio
+            ? await RemoteHLSSubtitleProxy.declaresSplitAudio(
+                originURL: originURL, httpHeaders: options.httpHeaders,
+                budgetSeconds: remoteHLSStandInBudgetSeconds)
+            : false
         try checkLoadCurrent(expectedGeneration)
         guard !options.isLive || needsRelay else { return nil }
-        guard !tracks.isEmpty || needsRelay else { return nil }
+        guard !tracks.isEmpty || needsRelay || retimesAudio else { return nil }
 
         let prepared = await RemoteHLSSubtitleProxy.prepare(
             originURL: originURL, tracks: tracks, httpHeaders: options.httpHeaders,
-            needsRelay: needsRelay, budgetSeconds: remoteHLSStandInBudgetSeconds)
+            needsRelay: needsRelay, retimesSplitAudio: retimesAudio,
+            budgetSeconds: remoteHLSStandInBudgetSeconds)
         // The playlist fetches suspend; a load()/stop() can have superseded this session meanwhile, and a
         // proxy nobody owns would keep its socket and decode task for the rest of the process.
         if loadGeneration != expectedGeneration { prepared?.tearDown() }

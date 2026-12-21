@@ -55,17 +55,19 @@ enum RemoteHLSSubtitleProxy {
                         tracks: [RemoteHLSSubtitleProvider.Track],
                         httpHeaders: [String: String],
                         needsRelay: Bool,
+                        retimesSplitAudio: Bool = false,
                         budgetSeconds: TimeInterval = budgetSeconds) async -> Prepared? {
-        guard !tracks.isEmpty || needsRelay else { return nil }
+        guard !tracks.isEmpty || needsRelay || retimesSplitAudio else { return nil }
         if !tracks.isEmpty {
             do {
                 let prepared = try await build(
                     originURL: originURL, tracks: tracks, httpHeaders: httpHeaders,
-                    needsRelay: needsRelay, budgetSeconds: budgetSeconds)
+                    needsRelay: needsRelay, retimesSplitAudio: retimesSplitAudio,
+                    budgetSeconds: budgetSeconds)
                 EngineLog.emit(
                     "[AetherEngine] #316: serving \(tracks.count) external subtitle rendition(s) over a "
                     + "rewritten master at \(prepared.masterURL.absoluteString), media "
-                    + (needsRelay ? "comes back through the AE#495 relay" : "stays at the origin"),
+                    + (needsRelay || retimesSplitAudio ? "comes back through the relay" : "stays at the origin"),
                     category: .engine)
                 return prepared
             } catch {
@@ -75,14 +77,30 @@ enum RemoteHLSSubtitleProxy {
                     category: .engine)
             }
         }
-        guard needsRelay else { return nil }
-        return relayOnly(originURL: originURL, httpHeaders: httpHeaders)
+        guard needsRelay || retimesSplitAudio else { return nil }
+        return relayOnly(originURL: originURL, httpHeaders: httpHeaders, retimesSplitAudio: retimesSplitAudio,
+                         reason: needsRelay ? "so the handshake runs where the evaluator is asked"
+                             : "so its demuxed audio is re-timed onto the sample grid")
+    }
+
+    /// Whether `originURL` is a master that serves audio as a separate rendition, which is what the
+    /// relay's audio re-timing is for. One bounded playlist GET; any failure answers false, and the
+    /// origin plays directly as before.
+    static func declaresSplitAudio(originURL: URL, httpHeaders: [String: String],
+                                   budgetSeconds: TimeInterval = budgetSeconds) async -> Bool {
+        let session = makeSession(budgetSeconds: budgetSeconds)
+        defer { session.finishTasksAndInvalidate() }
+        guard let (body, finalURL) = try? await fetchPlaylist(originURL, session: session, headers: httpHeaders)
+        else { return false }
+        return !SplitAudioPlaylist.audioRenditionURLs(inMaster: body, masterURL: finalURL).isEmpty
     }
 
     /// The AE#495 half with nothing to inject: no provider, no playlist reads, and the player is
     /// pointed at the relay's own address for the origin.
-    private static func relayOnly(originURL: URL, httpHeaders: [String: String]) -> Prepared? {
-        let relay = HLSOriginRelay()
+    private static func relayOnly(originURL: URL, httpHeaders: [String: String],
+                                  retimesSplitAudio: Bool = false,
+                                  reason: String = "so the handshake runs where the evaluator is asked") -> Prepared? {
+        let relay = HLSOriginRelay(retimesSplitAudio: retimesSplitAudio)
         relay.grantCredentials(to: originURL, httpHeaders: httpHeaders)
         let server = HLSLocalServer(relay: relay)
         do {
@@ -100,8 +118,8 @@ enum RemoteHLSSubtitleProxy {
             return nil
         }
         EngineLog.emit(
-            "[AetherEngine] AE#495: routing \(originURL.host ?? "the origin") through the relay so the "
-            + "handshake runs where the evaluator is asked", category: .engine)
+            "[AetherEngine] routing \(originURL.host ?? "the origin") through the relay \(reason)",
+            category: .engine)
         return Prepared(server: server, provider: nil, masterURL: entry)
     }
 
@@ -122,6 +140,7 @@ enum RemoteHLSSubtitleProxy {
                               tracks: [RemoteHLSSubtitleProvider.Track],
                               httpHeaders: [String: String],
                               needsRelay: Bool,
+                              retimesSplitAudio: Bool,
                               budgetSeconds: TimeInterval) async throws -> Prepared {
         let session = makeSession(budgetSeconds: budgetSeconds)
         defer { session.finishTasksAndInvalidate() }
@@ -143,7 +162,8 @@ enum RemoteHLSSubtitleProxy {
         let provider = RemoteHLSSubtitleProvider(tracks: tracks, masterBody: master,
                                                  programDuration: duration,
                                                  defaultHeaders: httpHeaders, mediaURL: originURL)
-        let relay: HLSOriginRelay? = needsRelay ? HLSOriginRelay() : nil
+        let relay: HLSOriginRelay? = needsRelay || retimesSplitAudio
+            ? HLSOriginRelay(retimesSplitAudio: retimesSplitAudio) : nil
         // Audit NET-109: the grant belongs to the URL the host handed over. A redirect target is
         // only allowed, or a cross-host redirect would move the token to the edge and leave the
         // host's own origin without it.
