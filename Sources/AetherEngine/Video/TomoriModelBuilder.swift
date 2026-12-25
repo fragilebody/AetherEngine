@@ -59,13 +59,36 @@ enum TomoriModelBuilder {
     private static let maxCachedModels = 16
     private static let cacheLock = NSLock()
 
-    /// True when a `.bin` weight file for `variant` is present in `Bundle.module` or at `weightsURL`.
+    /// True when a `.bin` weight file for `variant` (matching its `(c1, c2, c3)` header) is present
+    /// in `Bundle.module` or at `weightsURL`.
     static func isBundled(_ variant: VideoUpscaleOptions.Variant, weightsURL: URL? = nil) -> Bool {
         guard variant.isTomori else { return false }
-        if let weightsURL, FileManager.default.fileExists(atPath: weightsURL.path) { return true }
+        if let weightsURL {
+            return headerMatches(url: weightsURL, expectedChannels: variant.tomoriChannels)
+        }
         let resource = variant.resourceName
-        return Bundle.module.url(forResource: resource, withExtension: "bin", subdirectory: "Tomori") != nil
-            || Bundle.module.url(forResource: resource, withExtension: "bin") != nil
+        if let url = Bundle.module.url(forResource: resource, withExtension: "bin", subdirectory: "Tomori")
+            ?? Bundle.module.url(forResource: resource, withExtension: "bin") {
+            return headerMatches(url: url, expectedChannels: variant.tomoriChannels)
+        }
+        return false
+    }
+
+    private static func headerMatches(url: URL, expectedChannels: (Int, Int, Int)?) -> Bool {
+        guard let handle = try? FileHandle(forReadingFrom: url),
+              let data = try? handle.read(upToCount: 16),
+              data.count >= 16 else { return false }
+        try? handle.close()
+        guard data[0] == 0x54, data[1] == 0x4D, data[2] == 0x52, data[3] == 0x49 else { return false }
+        func u16(_ offset: Int) -> Int {
+            Int(UInt16(data[offset]) | (UInt16(data[offset + 1]) << 8))
+        }
+        let version = u16(4)
+        guard version == 1 || version == 2 else { return false }
+        if let exp = expectedChannels {
+            return (u16(6), u16(8), u16(10)) == exp
+        }
+        return true
     }
 
     /// Loads and validates the FP16 weight binary for `variant` from `weightsURL` (or `Bundle.module` fallback).

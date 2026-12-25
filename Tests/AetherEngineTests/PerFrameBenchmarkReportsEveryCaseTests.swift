@@ -30,7 +30,8 @@ struct PerFrameBenchmarkReportsEveryCaseTests {
             "upscale: 1080p to 2160p, line art with restore, wall time",
             "artcnn: 1080p to 2160p, c4f16, 10-bit wall time",
             "artcnn: 1080p to 2160p, c4f32, 10-bit wall time",
-            "tomori: 1080p to 2160p, tomoriUltra, 10-bit wall time",
+            "tomori: 1080p to 2160p, tomoriFast, 10-bit wall time",
+            "tomori: 1080p to 2160p, tomoriQuality, 10-bit wall time",
         ])
         // A case either ran with ordered numbers or was skipped with a reason.
         let consistent = report.results.allSatisfy { result in

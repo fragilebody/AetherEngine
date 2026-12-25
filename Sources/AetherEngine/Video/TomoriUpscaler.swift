@@ -123,6 +123,7 @@ final class TomoriUpscaler: @unchecked Sendable {
 
     let requestedVariant: VideoUpscaleOptions.Variant
     private let weightsURL: URL?
+    private let fallbackWeightsURL: URL?
     private let device: MTLDevice
     private let queue: MTLCommandQueue
     private let prepPipeline: MTLComputePipelineState
@@ -172,6 +173,7 @@ final class TomoriUpscaler: @unchecked Sendable {
         let safeUnits: MLComputeUnits = (computeUnits == .cpuAndGPU) ? .cpuAndNeuralEngine : computeUnits
         self.requestedVariant = options.variant
         self.weightsURL = options.weightsURL
+        self.fallbackWeightsURL = options.fallbackWeightsURL
         self.activeVariant = options.variant
         self._status = .warmingUp(options.variant)
         self.device = device
@@ -325,12 +327,21 @@ final class TomoriUpscaler: @unchecked Sendable {
 
     // MARK: - Session lifecycle & budget watchdog
 
+    private func weightsURL(for variant: VideoUpscaleOptions.Variant) -> URL? {
+        if variant == requestedVariant { return weightsURL }
+        if let fallbackWeightsURL, TomoriModelBuilder.isBundled(variant, weightsURL: fallbackWeightsURL) {
+            return fallbackWeightsURL
+        }
+        return nil
+    }
+
     private func resolveSessionLocked(for key: ModelKey) -> LoadedSession? {
         if let session, session.key == key { return session }
         guard !failedKeys.contains(key) else { return nil }
+        let resolvedWeightsURL = weightsURL(for: key.variant)
         if synchronousBuild {
             do {
-                let built = try Self.makeSession(for: key, weightsURL: weightsURL, device: device,
+                let built = try Self.makeSession(for: key, weightsURL: resolvedWeightsURL, device: device,
                                                  computeUnits: computeUnits, cacheDirectory: cacheDirectory)
                 session = built
                 return built
@@ -348,7 +359,7 @@ final class TomoriUpscaler: @unchecked Sendable {
             let gen = buildGeneration
             let units = computeUnits
             let cacheDir = cacheDirectory
-            let wURL = weightsURL
+            let wURL = resolvedWeightsURL
             let dev = device
             buildQueue.async { [weak self] in
                 guard let self else { return }
@@ -485,7 +496,7 @@ final class TomoriUpscaler: @unchecked Sendable {
         let budget = frameInterval * Self.budgetFraction
         guard median > budget else { return }
 
-        if let next = activeVariant.stepDownVariant {
+        if let next = activeVariant.stepDownVariant(fallbackWeightsURL: fallbackWeightsURL) {
             let from = activeVariant
             if next.isTomori {
                 activeVariant = next

@@ -21,15 +21,17 @@ public struct VideoUpscaleOptions: Sendable, Equatable, Hashable {
         case c4f32DS
         /// C4F32 trained to denoise and soften.
         case c4f32DN
-        /// Tomori Ultra (RGB 3-scale UNet 64/128/192, ~1.55M params, ~29 ms on M2 Pro ANE).
+        /// Tomori Ultra (RGB 3-scale UNet 64/128/192, ~1.53M params).
         case tomoriUltra
-        /// Tomori Quality (RGB 3-scale UNet 64/96/160, ~1.07M params): lighter Tomori (~25 ms on M2 Pro ANE).
+        /// Tomori Quality (RGB 3-scale UNet 64/96/160, ~1.05M params, ~26 ms on M2 Pro ANE).
         case tomoriQuality
+        /// Tomori Fast (RGB 3-scale UNet 48/96/128, ~0.78M params, ~21 ms on M2 Pro ANE).
+        case tomoriFast
 
         /// True for full-RGB Tomori UNet variants (vs luma-only ArtCNN variants).
         public var isTomori: Bool {
             switch self {
-            case .tomoriUltra, .tomoriQuality: true
+            case .tomoriUltra, .tomoriQuality, .tomoriFast: true
             case .c4f16, .c4f16DS, .c4f16DN, .c4f32, .c4f32DS, .c4f32DN: false
             }
         }
@@ -39,7 +41,7 @@ public struct VideoUpscaleOptions: Sendable, Equatable, Hashable {
             switch self {
             case .c4f16, .c4f16DS, .c4f16DN: 16
             case .c4f32, .c4f32DS, .c4f32DN: 32
-            case .tomoriUltra, .tomoriQuality: 0
+            case .tomoriUltra, .tomoriQuality, .tomoriFast: 0
             }
         }
 
@@ -48,20 +50,36 @@ public struct VideoUpscaleOptions: Sendable, Equatable, Hashable {
             switch self {
             case .tomoriUltra: (64, 128, 192)
             case .tomoriQuality: (64, 96, 160)
+            case .tomoriFast: (48, 96, 128)
             case .c4f16, .c4f16DS, .c4f16DN, .c4f32, .c4f32DS, .c4f32DN: nil
             }
         }
 
         /// Lightweight sibling for automatic step-down when a heavy variant overruns (e.g., 60 fps sources).
         public var stepDownVariant: Variant? {
+            stepDownVariant(fallbackWeightsURL: nil)
+        }
+
+        /// Lightweight sibling for automatic step-down, checking an optional external `fallbackWeightsURL`
+        /// for externally bundled Tomori weights.
+        public func stepDownVariant(fallbackWeightsURL: URL?) -> Variant? {
             switch self {
             case .tomoriUltra:
-                TomoriModelBuilder.isBundled(.tomoriQuality) ? .tomoriQuality : .c4f16
-            case .tomoriQuality: .c4f16
-            case .c4f32: .c4f16
-            case .c4f32DS: .c4f16DS
-            case .c4f32DN: .c4f16DN
-            case .c4f16, .c4f16DS, .c4f16DN: nil
+                if TomoriModelBuilder.isBundled(.tomoriQuality, weightsURL: fallbackWeightsURL) {
+                    return .tomoriQuality
+                }
+                if TomoriModelBuilder.isBundled(.tomoriFast, weightsURL: fallbackWeightsURL) {
+                    return .tomoriFast
+                }
+                return .c4f16
+            case .tomoriQuality:
+                return TomoriModelBuilder.isBundled(.tomoriFast, weightsURL: fallbackWeightsURL) ? .tomoriFast : .c4f16
+            case .tomoriFast:
+                return .c4f16
+            case .c4f32: return .c4f16
+            case .c4f32DS: return .c4f16DS
+            case .c4f32DN: return .c4f16DN
+            case .c4f16, .c4f16DS, .c4f16DN: return nil
             }
         }
 
@@ -75,6 +93,7 @@ public struct VideoUpscaleOptions: Sendable, Equatable, Hashable {
             case .c4f32DN: "ArtCNN_C4F32_DN"
             case .tomoriUltra: "Tomori_Ultra"
             case .tomoriQuality: "Tomori_Quality"
+            case .tomoriFast: "Tomori_Fast"
             }
         }
     }
@@ -82,10 +101,13 @@ public struct VideoUpscaleOptions: Sendable, Equatable, Hashable {
     public var variant: Variant
     /// Optional external path to a `.bin` weights file (used when weights are bundled outside AetherEngine).
     public var weightsURL: URL?
+    /// Optional external path to a lighter `.bin` weights file used if `variant` steps down (e.g. Quality -> Fast).
+    public var fallbackWeightsURL: URL?
 
-    public init(variant: Variant = .c4f32, weightsURL: URL? = nil) {
+    public init(variant: Variant = .c4f32, weightsURL: URL? = nil, fallbackWeightsURL: URL? = nil) {
         self.variant = variant
         self.weightsURL = weightsURL
+        self.fallbackWeightsURL = fallbackWeightsURL
     }
 }
 

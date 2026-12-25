@@ -8,30 +8,54 @@ import Testing
 @Suite("Tomori upscaler")
 struct TomoriUpscalerTests {
 
-    private static var weightsURL: URL? {
-        guard let path = ProcessInfo.processInfo.environment["AETHER_TOMORI_WEIGHTS"],
+    private static var qualityWeightsURL: URL? {
+        for env in ["AETHER_TOMORI_QUALITY_WEIGHTS", "AETHER_TOMORI_WEIGHTS"] {
+            if let path = ProcessInfo.processInfo.environment[env],
+               FileManager.default.fileExists(atPath: path) {
+                return URL(fileURLWithPath: path)
+            }
+        }
+        return nil
+    }
+
+    private static var fastWeightsURL: URL? {
+        guard let path = ProcessInfo.processInfo.environment["AETHER_TOMORI_FAST_WEIGHTS"],
               FileManager.default.fileExists(atPath: path) else { return nil }
         return URL(fileURLWithPath: path)
     }
 
-    @Test func loadsTomoriUltraWeights() throws {
-        guard let weightsURL = Self.weightsURL else { return }
-        #expect(TomoriModelBuilder.isBundled(.tomoriUltra, weightsURL: weightsURL))
-        let w = try TomoriModelBuilder.loadWeights(for: .tomoriUltra, weightsURL: weightsURL)
-        #expect((w.c1, w.c2, w.c3) == (64, 128, 192))
-        #expect(w.version == 1 || w.version == 2)
-        #expect(w.layers.count == (w.version == 2 ? 17 : 15))
-        #expect(w.layers[0].cin == 12 && w.layers[0].cout == 64 && w.layers[0].kernelSize == 3 && !w.layers[0].isDeconv)
-        #expect(w.layers[9].cin == 192 && w.layers[9].cout == 128 && w.layers[9].kernelSize == 2 && w.layers[9].isDeconv)
-        #expect(w.layers[11].cin == 128 && w.layers[11].cout == 64 && w.layers[11].kernelSize == 2 && w.layers[11].isDeconv)
-        if w.version == 2 {
-            #expect(w.c0 == 16)
-            #expect(w.layers[14].cin == 64 && w.layers[14].cout == 16 && w.layers[14].kernelSize == 2 && w.layers[14].isDeconv)
-            #expect(w.layers[15].cin == 16 && w.layers[15].cout == 16 && w.layers[15].kernelSize == 3 && !w.layers[15].isDeconv)
-            #expect(w.layers[16].cin == 16 && w.layers[16].cout == 12 && w.layers[16].kernelSize == 3 && !w.layers[16].isDeconv)
-        } else {
-            #expect(w.layers[14].cin == 64 && w.layers[14].cout == 48 && w.layers[14].kernelSize == 3 && !w.layers[14].isDeconv)
+    private static func matchingVariant(for weightsURL: URL) -> VideoUpscaleOptions.Variant? {
+        [.tomoriQuality, .tomoriFast, .tomoriUltra].first {
+            TomoriModelBuilder.isBundled($0, weightsURL: weightsURL)
         }
+    }
+
+    @Test func loadsTomoriWeights() throws {
+        var checked = 0
+        for (urlOpt, expectedVariant) in [(Self.qualityWeightsURL, VideoUpscaleOptions.Variant?.none),
+                                          (Self.fastWeightsURL, .some(.tomoriFast))] {
+            guard let weightsURL = urlOpt else { continue }
+            let variant = try #require(expectedVariant ?? Self.matchingVariant(for: weightsURL))
+            #expect(TomoriModelBuilder.isBundled(variant, weightsURL: weightsURL))
+            let (c1, c2, c3) = try #require(variant.tomoriChannels)
+            let w = try TomoriModelBuilder.loadWeights(for: variant, weightsURL: weightsURL)
+            #expect((w.c1, w.c2, w.c3) == (c1, c2, c3))
+            #expect(w.version == 1 || w.version == 2)
+            #expect(w.layers.count == (w.version == 2 ? 17 : 15))
+            #expect(w.layers[0].cin == 12 && w.layers[0].cout == c1 && w.layers[0].kernelSize == 3 && !w.layers[0].isDeconv)
+            #expect(w.layers[9].cin == c3 && w.layers[9].cout == c2 && w.layers[9].kernelSize == 2 && w.layers[9].isDeconv)
+            #expect(w.layers[11].cin == c2 && w.layers[11].cout == c1 && w.layers[11].kernelSize == 2 && w.layers[11].isDeconv)
+            if w.version == 2 {
+                #expect(w.c0 > 0)
+                #expect(w.layers[14].cin == c1 && w.layers[14].cout == w.c0 && w.layers[14].kernelSize == 2 && w.layers[14].isDeconv)
+                #expect(w.layers[15].cin == w.c0 && w.layers[15].cout == w.c0 && w.layers[15].kernelSize == 3 && !w.layers[15].isDeconv)
+                #expect(w.layers[16].cin == w.c0 && w.layers[16].cout == 12 && w.layers[16].kernelSize == 3 && !w.layers[16].isDeconv)
+            } else {
+                #expect(w.layers[14].cin == c1 && w.layers[14].cout == 48 && w.layers[14].kernelSize == 3 && !w.layers[14].isDeconv)
+            }
+            checked += 1
+        }
+        _ = checked
     }
 
     @Test func padLayoutEnforcesStride8PhaseAnd64ByteAlignment() {
@@ -53,22 +77,25 @@ struct TomoriUpscalerTests {
     }
 
     @Test func compilesAndCachesCoreMLModel() throws {
-        guard let weightsURL = Self.weightsURL else { return }
+        guard let weightsURL = Self.qualityWeightsURL,
+              let variant = Self.matchingVariant(for: weightsURL) else { return }
         let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("TomoriTest-\(UUID().uuidString)")
         defer { try? FileManager.default.removeItem(at: tmp) }
         let layout = TomoriUpscaler.PadLayout.forSource(width: 64, height: 64)
         let url1 = try TomoriModelBuilder.compiledModelURL(
-            variant: .tomoriUltra, weightsURL: weightsURL, width: layout.s2dWidth, height: layout.s2dHeight, cacheDirectory: tmp
+            variant: variant, weightsURL: weightsURL, width: layout.s2dWidth, height: layout.s2dHeight, cacheDirectory: tmp
         )
         #expect(FileManager.default.fileExists(atPath: url1.path))
         let url2 = try TomoriModelBuilder.compiledModelURL(
-            variant: .tomoriUltra, weightsURL: weightsURL, width: layout.s2dWidth, height: layout.s2dHeight, cacheDirectory: tmp
+            variant: variant, weightsURL: weightsURL, width: layout.s2dWidth, height: layout.s2dHeight, cacheDirectory: tmp
         )
         #expect(url1 == url2)
     }
 
     @Test func endToEndTenBitUpscaleExact2xAndScaledRetinaTarget() throws {
-        guard let weightsURL = Self.weightsURL, MTLCreateSystemDefaultDevice() != nil else { return }
+        guard let weightsURL = Self.qualityWeightsURL,
+              let variant = Self.matchingVariant(for: weightsURL),
+              MTLCreateSystemDefaultDevice() != nil else { return }
         let srcW = 100, srcH = 80
         let input = try makeUniformP010(width: srcW, height: srcH, yCode10: 512, cbCode10: 512, crCode10: 512)
         let cleanAp: [String: Any] = [
@@ -82,7 +109,7 @@ struct TomoriUpscalerTests {
         let ditherer = try #require(VideoDitherer(
             options: VideoDitherOptions(algorithm: .none, depth: .bits(10)),
             deband: nil,
-            upscale: VideoUpscaleOptions(variant: .tomoriUltra, weightsURL: weightsURL),
+            upscale: VideoUpscaleOptions(variant: variant, weightsURL: weightsURL, fallbackWeightsURL: Self.fastWeightsURL),
             device: nil,
             synchronousMatrix: true,
             synchronousUpscaler: true
@@ -119,12 +146,15 @@ struct TomoriUpscalerTests {
     }
 
     @Test func endToEndWithDebandSplit() throws {
-        guard let weightsURL = Self.weightsURL, MTLCreateSystemDefaultDevice() != nil else { return }
+        let candidateURL = Self.fastWeightsURL ?? Self.qualityWeightsURL
+        guard let weightsURL = candidateURL,
+              let variant = Self.matchingVariant(for: weightsURL),
+              MTLCreateSystemDefaultDevice() != nil else { return }
         let input = try makeUniformP010(width: 96, height: 64, yCode10: 420, cbCode10: 512, crCode10: 512)
         let ditherer = try #require(VideoDitherer(
             options: VideoDitherOptions(algorithm: .fruit, depth: .bits(10)),
             deband: VideoDebandOptions(),
-            upscale: VideoUpscaleOptions(variant: .tomoriUltra, weightsURL: weightsURL),
+            upscale: VideoUpscaleOptions(variant: variant, weightsURL: weightsURL),
             device: nil,
             synchronousMatrix: true,
             synchronousUpscaler: true
@@ -137,24 +167,44 @@ struct TomoriUpscalerTests {
 
     @Test func watchdogStepsDownToArtCNNFastWhenOverBudget() throws {
         guard let device = MTLCreateSystemDefaultDevice(), let queue = device.makeCommandQueue() else { return }
-        let upscaler = try #require(TomoriUpscaler(
-            options: VideoUpscaleOptions(variant: .tomoriUltra),
+        // 1. Without fallbackWeightsURL, Tomori Quality steps straight down to ArtCNN c4f16.
+        let noFallback = try #require(TomoriUpscaler(
+            options: VideoUpscaleOptions(variant: .tomoriQuality),
             device: device, queue: queue, synchronousBuild: true
         ))
-        // Simulate 48 frames exceeding 60fps (16.67 ms) budget.
         for _ in 0..<TomoriUpscaler.budgetWindow {
-            upscaler.recordFrameDuration(0.032, frameInterval: 1.0 / 60.0, width: 1920, height: 1080)
+            noFallback.recordFrameDuration(0.032, frameInterval: 1.0 / 60.0, width: 1920, height: 1080)
         }
-        let expectedNext = VideoUpscaleOptions.Variant.tomoriUltra.stepDownVariant
-        #expect(expectedNext != nil)
-        #expect(upscaler.status == .steppedDown(from: .tomoriUltra, to: expectedNext!))
-        if !expectedNext!.isTomori {
-            #expect(upscaler.fallbackArtCNNVariant == expectedNext)
+        #expect(noFallback.status == .steppedDown(from: .tomoriQuality, to: .c4f16))
+        #expect(noFallback.fallbackArtCNNVariant == .c4f16)
+
+        // 2. With external fallbackWeightsURL pointing to Tomori Fast, Quality steps down to Tomori Fast first,
+        //    and then to ArtCNN c4f16 if Tomori Fast also overruns.
+        if let qualityURL = Self.qualityWeightsURL,
+           let fastURL = Self.fastWeightsURL,
+           TomoriModelBuilder.isBundled(.tomoriQuality, weightsURL: qualityURL),
+           TomoriModelBuilder.isBundled(.tomoriFast, weightsURL: fastURL) {
+            let cascaded = try #require(TomoriUpscaler(
+                options: VideoUpscaleOptions(variant: .tomoriQuality, weightsURL: qualityURL, fallbackWeightsURL: fastURL),
+                device: device, queue: queue, synchronousBuild: true
+            ))
+            for _ in 0..<TomoriUpscaler.budgetWindow {
+                cascaded.recordFrameDuration(0.039, frameInterval: 1.0 / 24.0, width: 96, height: 64)
+            }
+            #expect(cascaded.status == .steppedDown(from: .tomoriQuality, to: .tomoriFast))
+            #expect(cascaded.fallbackArtCNNVariant == nil)
+
+            for _ in 0..<TomoriUpscaler.budgetWindow {
+                cascaded.recordFrameDuration(0.032, frameInterval: 1.0 / 60.0, width: 96, height: 64)
+            }
+            #expect(cascaded.status == .steppedDown(from: .tomoriQuality, to: .c4f16))
+            #expect(cascaded.fallbackArtCNNVariant == .c4f16)
         }
     }
 
     @Test func pixelParityMatchesPyTorchFP16Reference() throws {
-        guard let weightsURL = Self.weightsURL,
+        guard let weightsURL = Self.qualityWeightsURL,
+              let variant = Self.matchingVariant(for: weightsURL),
               let refPath = ProcessInfo.processInfo.environment["AETHER_TOMORI_PARITY_REF"],
               FileManager.default.fileExists(atPath: refPath),
               MTLCreateSystemDefaultDevice() != nil else { return }
@@ -175,7 +225,7 @@ struct TomoriUpscalerTests {
         let ditherer = try #require(VideoDitherer(
             options: VideoDitherOptions(algorithm: .none, depth: .bits(10)),
             deband: nil,
-            upscale: VideoUpscaleOptions(variant: .tomoriUltra, weightsURL: weightsURL),
+            upscale: VideoUpscaleOptions(variant: variant, weightsURL: weightsURL),
             device: nil,
             synchronousMatrix: true,
             synchronousUpscaler: true

@@ -113,14 +113,24 @@ struct PerFrameBenchmark {
             let name = "artcnn: 1080p to 2160p, \(variant.rawValue), 10-bit wall time"
             results.append(includesGPU ? artCNN(name: name, variant: variant) : Self.skipped(name, "not requested"))
         }
-        let tomoriName = "tomori: 1080p to 2160p, tomoriUltra, 10-bit wall time"
-        let tomoriURL = ProcessInfo.processInfo.environment["AETHER_TOMORI_WEIGHTS"].map { URL(fileURLWithPath: $0) }
-        if !includesGPU {
-            results.append(Self.skipped(tomoriName, "not requested"))
-        } else if !TomoriModelBuilder.isBundled(.tomoriUltra, weightsURL: tomoriURL) {
-            results.append(Self.skipped(tomoriName, "weights not bundled (set AETHER_TOMORI_WEIGHTS)"))
-        } else {
-            results.append(artCNN(name: tomoriName, variant: .tomoriUltra, weightsURL: tomoriURL))
+        let tomoriCases: [(VideoUpscaleOptions.Variant, URL?, String)] = [
+            (.tomoriFast,
+             ProcessInfo.processInfo.environment["AETHER_TOMORI_FAST_WEIGHTS"].map { URL(fileURLWithPath: $0) },
+             "AETHER_TOMORI_FAST_WEIGHTS"),
+            (.tomoriQuality,
+             (ProcessInfo.processInfo.environment["AETHER_TOMORI_QUALITY_WEIGHTS"]
+                ?? ProcessInfo.processInfo.environment["AETHER_TOMORI_WEIGHTS"]).map { URL(fileURLWithPath: $0) },
+             "AETHER_TOMORI_QUALITY_WEIGHTS"),
+        ]
+        for (variant, url, envVar) in tomoriCases {
+            let tomoriName = "tomori: 1080p to 2160p, \(variant.rawValue), 10-bit wall time"
+            if !includesGPU {
+                results.append(Self.skipped(tomoriName, "not requested"))
+            } else if !TomoriModelBuilder.isBundled(variant, weightsURL: url) {
+                results.append(Self.skipped(tomoriName, "weights not bundled (set \(envVar))"))
+            } else {
+                results.append(artCNN(name: tomoriName, variant: variant, weightsURL: url))
+            }
         }
         return PerFrameBenchmarkReport(device: Self.deviceName(), os: ProcessInfo.processInfo.operatingSystemVersionString,
                                        width: width, height: height, results: results)
