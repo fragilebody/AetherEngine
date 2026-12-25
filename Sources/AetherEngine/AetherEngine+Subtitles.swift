@@ -327,18 +327,30 @@ extension AetherEngine {
             ?? softwareHost?.makeOverlayDecoder(streamIndex: streamIndex)
     }
 
-    /// Start (or keep) the 500ms drain loop. Requests an immediate tick so a fresh selection
+    /// Start (or keep) the 500ms drain loop, which ticks faster while a fresh window still fills
+    /// (`SubtitleOverlayDrainer.tickNanoseconds`). Requests an immediate tick so a fresh selection
     /// backfills from the packet store without waiting out the first interval (#32 tap-overlay UX).
     func startSubtitleDrainer() {
         requestSubtitleDrainTick()
         guard subtitleDrainerTask == nil else { return }
         subtitleDrainerTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: AetherEngine.subtitleDrainTickNanoseconds)
+                guard let pause = self?.nextSubtitleDrainTickNanoseconds() else { return }
+                try? await Task.sleep(nanoseconds: pause)
                 guard let self, !Task.isCancelled else { return }
                 self.requestSubtitleDrainTick()
             }
         }
+    }
+
+    private func nextSubtitleDrainTickNanoseconds() -> UInt64 {
+        let now = Double(DispatchTime.now().uptimeNanoseconds) / 1_000_000_000
+        let playhead = sourceTime
+        return SubtitleOverlayDrainer.tickNanoseconds(
+            sinceReset: subtitleDrainLastResetUptime.map { now - $0 },
+            decodedAhead: subtitleDrainTargets.keys.compactMap { subtitleDrainCursors[$0]?.lastDecodedPts }.min()
+                .map { $0 - playhead },
+            steady: Self.subtitleDrainTickNanoseconds)
     }
 
     /// AE#628: the drain loop's tick. Plans on the MainActor, decodes the batch off it, and applies
@@ -381,6 +393,7 @@ extension AetherEngine {
         subtitleDrainCursors.removeAll()
         sidecarBitmapSources.removeAll()   // #921
         subtitleDrainLastTickUptime = nil   // #271
+        subtitleDrainLastResetUptime = nil
         subtitleResolutionLastFrontier.removeAll()   // #250
         subtitleResolutionCoverageStated.removeAll()   // #318
         subtitleDeliveryLastOutcome.removeAll()   // #357
@@ -491,6 +504,7 @@ extension AetherEngine {
                 window = (from, through)
             case .resetAndDecode(let from, let through):
                 isReset = true
+                subtitleDrainLastResetUptime = tickUptime
                 // AE#1022: whatever this reset refuses is stated again by its own decode.
                 subtitleLandingAwaitingGround[channel] = nil
                 coverageStart = from

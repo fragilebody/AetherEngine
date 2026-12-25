@@ -2,6 +2,19 @@ import Testing
 @testable import AetherEngine
 
 struct SubtitleOverlayDrainerTests {
+    @Test("a fresh window ticks faster until it is read far enough ahead, and only for a while")
+    func freshWindowCatchesUp() {
+        let steady: UInt64 = 500_000_000, fast = SubtitleOverlayDrainer.catchUpTickNanoseconds
+        func pause(_ sinceReset: Double?, _ ahead: Double?) -> UInt64 {
+            SubtitleOverlayDrainer.tickNanoseconds(sinceReset: sinceReset, decodedAhead: ahead, steady: steady)
+        }
+        #expect(pause(0, nil) == fast)
+        #expect(pause(0.5, -1.7) == fast)
+        #expect(pause(0.5, SubtitleOverlayDrainer.catchUpLeadSeconds) == steady)
+        #expect(pause(SubtitleOverlayDrainer.catchUpSeconds, -1.7) == steady)
+        #expect(pause(nil, nil) == steady)
+    }
+
     @Test("fresh target decodes from playhead minus backscan")
     func freshTargetBackscans() {
         let plan = SubtitleOverlayDrainer.drainPlan(cursor: nil, playhead: 100,

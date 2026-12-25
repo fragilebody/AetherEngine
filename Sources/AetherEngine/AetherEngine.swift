@@ -1687,6 +1687,9 @@ public final class AetherEngine: ObservableObject {
     /// a seek by the next one (`SubtitleOverlayDrainer.drainPlan`). Per tick, not per channel: both
     /// channels are planned in the same pass off the same playhead. nil before the first tick.
     var subtitleDrainLastTickUptime: Double?
+    /// When the drain last began a fresh window (a selection, a start or a seek). Its first ticks come
+    /// faster, see `SubtitleOverlayDrainer.tickNanoseconds`.
+    var subtitleDrainLastResetUptime: Double?
     /// #271: the OCR worker's own tick timestamp; same rule, separate cadence.
     var subtitleOCRLastTickUptime: Double?
     /// #250: the frontier source of the last statement emitted per channel, so a change of source

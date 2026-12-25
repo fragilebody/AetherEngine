@@ -43,6 +43,22 @@ enum SubtitleOverlayDrainer {
     /// the scan never skips late-arriving packets.
     static let minimumScanWindowSeconds: Double = 1.0
 
+    /// The pause between ticks while a fresh window fills, how long that may go on, and how far ahead
+    /// of the playhead decoded subtitles must reach for it to end.
+    static let catchUpTickNanoseconds: UInt64 = 100_000_000
+    static let catchUpSeconds: Double = 2
+    static let catchUpLeadSeconds: Double = 5
+
+    /// The pause before the next tick. A window's first tick runs before the harvest has read much past
+    /// the playhead, so a line starting within the steady pause was delivered after its frames had been
+    /// composed without it. `sinceReset` is nil when no window was begun. A silent stretch looks like an
+    /// unread one here, which is why `catchUpSeconds` ends it.
+    static func tickNanoseconds(sinceReset: Double?, decodedAhead: Double?, steady: UInt64) -> UInt64 {
+        guard let sinceReset, sinceReset < catchUpSeconds else { return steady }
+        if let decodedAhead, decodedAhead >= catchUpLeadSeconds { return steady }
+        return min(catchUpTickNanoseconds, steady)
+    }
+
     /// #271: `elapsedSinceLastPlan` is the wall time between this plan and the previous one. Steady
     /// playback advances the playhead by roughly that much, so a tick that itself took longer than
     /// `jumpThreshold` would otherwise read its own duration as a seek and reset onto a fresh,
